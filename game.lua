@@ -22,6 +22,7 @@ local PerformanceLab = require("performance_lab")
 local RenderProfiler = require("render_profiler")
 local Particles = require("particles")
 local Fonts = require("fonts")
+local PixelGrid = require("pixel_grid")
 local Localization = require("localization")
 local NumberFormat = require("number_format")
 local Tilt = require("tilt")
@@ -33,6 +34,7 @@ local TicketStrip = require("ticket_strip")
 local Milestones = require("milestone_queue")
 local CardArt = require("card_art")
 local ModLoader = require("mod_loader")
+local SaveIO = require("save_io")
 
 --- Seconds between revealing each payout line on the round-win screen.
 ---
@@ -135,8 +137,25 @@ local function table_array_deep_copy(src)
     return out
 end
 
+--- Memo for `encode_lua_string` and `encode_string_key`. A run snapshot repeats the same few
+--- hundred strings (ids, suits, field names) on every save, and `%q` was a large share of the
+--- encode. Flushed whole when it grows past the cap, so stray one-off strings (seeds, profile
+--- names) cannot accumulate.
+local ENCODE_CACHE_CAP = 4096
+local encoded_strings, encoded_string_count = {}, 0
+local encoded_keys, encoded_key_count = {}, 0
+
 local function encode_lua_string(s)
-    return string.format("%q", tostring(s))
+    s = tostring(s)
+    local code = encoded_strings[s]
+    if code then return code end
+    code = string.format("%q", s)
+    if encoded_string_count >= ENCODE_CACHE_CAP then
+        encoded_strings, encoded_string_count = {}, 0
+    end
+    encoded_strings[s] = code
+    encoded_string_count = encoded_string_count + 1
+    return code
 end
 
 --- Identifier-shaped strings that are still reserved, so they cannot be emitted as a bare
@@ -151,36 +170,90 @@ local LUA_KEYWORDS = {
     ["until"] = true, ["while"] = true,
 }
 
-local function serialize_lua_value(v)
+--- `key=` for a string key: bare when it is a usable identifier, bracketed otherwise.
+local function encode_string_key(k)
+    local code = encoded_keys[k]
+    if code then return code end
+    if k:match("^[%a_][%w_]*$") and not LUA_KEYWORDS[k] then
+        code = k .. "="
+    else
+        code = "[" .. encode_lua_string(k) .. "]="
+    end
+    if encoded_key_count >= ENCODE_CACHE_CAP then
+        encoded_keys, encoded_key_count = {}, 0
+    end
+    encoded_keys[k] = code
+    encoded_key_count = encoded_key_count + 1
+    return code
+end
+
+local function encode_scalar(v)
     local tv = type(v)
-    if tv == "nil" then return "nil" end
     if tv == "number" then
         if v ~= v or v == math.huge or v == -math.huge then
             return "0"
         end
         return tostring(v)
     end
-    if tv == "boolean" then return v and "true" or "false" end
     if tv == "string" then return encode_lua_string(v) end
-    if tv ~= "table" then return "nil" end
+    if tv == "boolean" then return v and "true" or "false" end
+    return "nil"
+end
 
-    local parts = {}
-    local n = #v
-    for i = 1, n do
-        parts[#parts + 1] = serialize_lua_value(v[i])
+local serialize_lua_value
+
+--- Append the encoding of `v` to `buf` after index `n`; returns the new length. Everything
+--- goes into one buffer and is joined once at the end. The previous encoder joined a table per
+--- nesting level, so a deep snapshot was copied once per level -- issue #94 measured 70-90 ms
+--- per run save for that on an Old 3DS. The output is byte-for-byte what it produced.
+local function serialize_into(buf, n, v)
+    if type(v) ~= "table" then
+        n = n + 1
+        buf[n] = encode_scalar(v)
+        return n
+    end
+
+    n = n + 1
+    buf[n] = "{"
+    local first = true
+    local len = #v
+    for i = 1, len do
+        if first then
+            first = false
+        else
+            n = n + 1
+            buf[n] = ","
+        end
+        n = serialize_into(buf, n, v[i])
     end
     for k, val in pairs(v) do
-        if not (type(k) == "number" and k >= 1 and k <= n and math.floor(k) == k) then
-            local key_expr
-            if type(k) == "string" and k:match("^[%a_][%w_]*$") and not LUA_KEYWORDS[k] then
-                key_expr = k
+        local tk = type(k)
+        if not (tk == "number" and k >= 1 and k <= len and math.floor(k) == k) then
+            if first then
+                first = false
             else
-                key_expr = "[" .. serialize_lua_value(k) .. "]"
+                n = n + 1
+                buf[n] = ","
             end
-            parts[#parts + 1] = key_expr .. "=" .. serialize_lua_value(val)
+            n = n + 1
+            if tk == "string" then
+                buf[n] = encode_string_key(k)
+            else
+                buf[n] = "[" .. serialize_lua_value(k) .. "]="
+            end
+            n = serialize_into(buf, n, val)
         end
     end
-    return "{" .. table.concat(parts, ",") .. "}"
+    n = n + 1
+    buf[n] = "}"
+    return n
+end
+
+serialize_lua_value = function(v)
+    if type(v) ~= "table" then return encode_scalar(v) end
+    local buf = {}
+    local n = serialize_into(buf, 0, v)
+    return table.concat(buf, "", 1, n)
 end
 
 ---@param seed string|nil Optional eight-character run seed.
@@ -941,6 +1014,11 @@ end
 
 --- Every queued draw has landed: the hand is whole again.
 function Game:boss_on_hand_deal_complete()
+    -- The Fish only turns over the draw that follows a play. Its count is a hand's worth, but
+    -- a play draws back just the cards it spent, so the remainder flipped the next draws too,
+    -- discards included (issue #80). The reference clears `prepped` once the draw lands
+    -- (`blind.lua`, `Blind:drawn_to_hand`).
+    if self.boss_runtime then self.boss_runtime.fish_face_down_draws = 0 end
     self:_boss_select_forced_card_if_needed()
     local drawn = self._cards_drawn_this_deal
     self._cards_drawn_this_deal = nil
@@ -1011,27 +1089,37 @@ function Game:boss_after_discard_or_play(reason)
     if reason == "play" and boss_id == "bl_fish" then
         self.boss_runtime.fish_face_down_draws = self:get_effective_hand_size_limit()
         self:notify_boss_effect_triggered({ reason = "fish_after_play" })
+    elseif boss_id == "bl_fish" then
+        -- A discard's draw is face up, even if the play's draw found the deck empty and so
+        -- never reached its deal-complete.
+        self.boss_runtime.fish_face_down_draws = 0
     end
 end
 
-function Game:boss_after_play_before_draw()
-    local boss_id = self:get_active_boss_blind_id()
-    if boss_id ~= "bl_hook" then return end
+--- The Hook's two discards. They come from the cards still held while the played hand sits
+--- in the play area, before anything scores (`blind.lua:466-486`), so held-in-hand effects
+--- never see them. The play sequence calls this with `mid_play`.
+---@param mid_play boolean|nil
+---@return integer removed
+function Game:boss_hook_discard(mid_play)
     local hand = self.hand
-    if not hand or not hand.cards then return end
+    if not hand or not hand.cards then return 0 end
     -- Pick from a shrinking list as the reference does, then discard the picks together.
     local remaining = {}
-    for i = 1, #hand.cards do remaining[i] = i end
+    for i = 1, #hand.cards do
+        local node = hand.card_nodes and hand.card_nodes[i]
+        if not (node and (node.selected or node.scoring_center)) then
+            remaining[#remaining + 1] = i
+        end
+    end
     local picks = {}
     for _ = 1, 2 do
         if #remaining <= 0 then break end
         local k = self:random("hook", 1, #remaining)
         picks[#picks + 1] = table.remove(remaining, k)
     end
-    local removed = hand.discard_cards_by_hook and hand:discard_cards_by_hook(picks) or 0
-    if removed > 0 then
-        self:notify_boss_effect_triggered({ reason = "hook_discard", count = removed })
-    end
+    if #picks == 0 then return 0 end
+    return hand.discard_cards_by_hook and hand:discard_cards_by_hook(picks, { mid_play = mid_play }) or 0
 end
 
 function Game:boss_before_play_selected(selected_nodes)
@@ -1108,6 +1196,55 @@ function Game:boss_should_void_current_play()
         or self.boss_runtime.psychic_void_play == true
 end
 
+--- Hands the play sequence the dollars The Tooth still has to take, and forgets them.
+---@return integer
+function Game:take_tooth_pending()
+    local rt = self.boss_runtime
+    local n = rt and math.max(0, math.floor(tonumber(rt.tooth_pending) or 0)) or 0
+    if rt then rt.tooth_pending = nil end
+    return n
+end
+
+--- Whether The Hook still has to discard for the hand just played, and forgets it.
+---@return boolean
+function Game:take_hook_pending()
+    local rt = self.boss_runtime
+    local pending = rt and rt.hook_pending == true or false
+    if rt then rt.hook_pending = nil end
+    return pending
+end
+
+--- The beat `play_cards_from_highlighted` gives a boss whose `press_play` acted (The Hook,
+--- The Tooth): the blind chip juices and `tarot2` rings twice, the second lower and 0.06 s
+--- later (`state_events.lua:488-500`).
+function Game:boss_press_play_sting()
+    self:shake(1)
+    if Moveable and Moveable.juice_up then
+        self._blind_chip_juice_state = self._blind_chip_juice_state or {}
+        Moveable.juice_up(self._blind_chip_juice_state)
+    end
+    if Sfx and Sfx.play then Sfx.play("tarot2", 1, 0.4) end
+    -- The same delayed second note as the "Nope!" sting.
+    self._nope_sfx_timer = 0.06
+end
+
+--- One beat of The Tooth: the card juices and $1 goes through the normal loss path --
+--- wallet, "-$1" popup over the card, `coin1` (`blind.lua:500-502`, `ease_dollars`).
+---@param node table|nil the played card being charged for
+function Game:boss_tooth_charge_card(node)
+    self.money = (tonumber(self.money) or 0) - 1
+    local vt = node and node.VT
+    if vt and Popup then
+        local off = node.collision_offset or { x = 0, y = 0 }
+        local s = tonumber(vt.scale) or 1
+        local p = Popup()
+        p:spawn(1, "money_loss", vt.x + (off.x or 0) + (vt.w / 2) * s, vt.y + (off.y or 0) + (vt.h / 2) * s)
+        self:addPopup(p)
+    end
+    if node and node.juice_up then node:juice_up() end
+    if Sfx and Sfx.play then Sfx.play("coin1") end
+end
+
 function Game:boss_apply_on_hand_submitted(selected_nodes)
     local boss_id = self:get_active_boss_blind_id()
     local hand_idx = tonumber(self.selectedHand) or -1
@@ -1123,12 +1260,20 @@ function Game:boss_apply_on_hand_submitted(selected_nodes)
     if not boss_id then return end
 
     if boss_id == "bl_tooth" then
+        -- The dollars are not taken here: the play sequence charges them one card at a time
+        -- (`Game:boss_tooth_charge_card`), the way `Blind:press_play` queues an
+        -- `ease_dollars(-1)` per played card (`blind.lua:497-504`).
         local n = type(selected_nodes) == "table" and #selected_nodes or 0
-        local before = tonumber(self.money) or 0
-        self.money = tonumber(self.money) or 0 - n
-        if (tonumber(self.money) or 0) < before then
-            self:notify_boss_effect_triggered({ reason = "tooth_money_loss", amount = before - (tonumber(self.money) or 0) })
+        if n > 0 then
+            self.boss_runtime = self.boss_runtime or {}
+            self.boss_runtime.tooth_pending = (tonumber(self.boss_runtime.tooth_pending) or 0) + n
+            self:notify_boss_effect_triggered({ reason = "tooth_money_loss", amount = n, quiet = true })
         end
+    elseif boss_id == "bl_hook" then
+        -- `triggered` is set whether or not any card is left to take (`blind.lua:484`).
+        self.boss_runtime = self.boss_runtime or {}
+        self.boss_runtime.hook_pending = true
+        self:notify_boss_effect_triggered({ reason = "hook_discard", quiet = true })
     elseif boss_id == "bl_ox" then
         local target_idx = self:most_played_hand_index()
         if target_idx > 0 and hand_idx == target_idx then
@@ -1305,8 +1450,9 @@ function Game:notify_boss_effect_triggered(meta)
     -- The reference juices the blind chip and HUD debuff text every time a boss ability
     -- fires (`reference/Balatro/functions/state_events.lua:492-494`, `blind.lua:417-423`) —
     -- without it a card scoring zero is illegible. The port's blind chip lives on the top
-    -- readout, so the playfield rattle carries the beat.
-    self:shake(1)
+    -- readout, so the playfield rattle carries the beat. A `quiet` trigger leaves it to the
+    -- boss's own sting, which comes later in the play (`Game:boss_press_play_sting`).
+    if not (meta and meta.quiet) then self:shake(1) end
     -- Mirrors `G.GAME.blind.triggered` (`reference/Balatro/blind.lua:484`): set when a boss
     -- ability fires, cleared when the next hand is played. Matador reads it at `joker_main`.
     self.blind_triggered_this_hand = true
@@ -2082,7 +2228,10 @@ function Game:sync_backdrop_state(state_id)
     if name then Backdrop.set_state(name) end
 end
 
-function Game:set_state(state_id)
+---@param state_id integer
+---@param opts? { skip_autosave?: boolean } `skip_autosave` for a caller that check-points
+---   itself once it is done (the blind deal) or knows nothing changed (leaving pause).
+function Game:set_state(state_id, opts)
     local prev = self.STATE
     local menu = self.STATES and self.STATES.MENU
     if menu and prev == menu and state_id ~= menu then
@@ -2095,13 +2244,18 @@ function Game:set_state(state_id)
     -- Check-point on arrival at a stable state, the way the reference saves on every state
     -- transition. Without this the only saves were deck-select, save-and-quit and victory,
     -- so closing the lid mid-run lost the run.
-    if prev ~= state_id and self.autosave_run then
+    if prev ~= state_id and self.autosave_run and not (opts and opts.skip_autosave) then
         for name in pairs(AUTOSAVE_STATES) do
             if self.STATES and state_id == self.STATES[name] then
                 self:autosave_run()
                 break
             end
         end
+    end
+    -- The end of a run is where deferred writes stop waiting: nothing after it check-points.
+    if prev ~= state_id and self.STATES
+        and (state_id == self.STATES.GAME_OVER or state_id == self.STATES.YOU_WIN) then
+        self:flush_pending_saves()
     end
 end
 
@@ -2982,7 +3136,7 @@ function Game:enter_pause_menu()
     -- Load this tiny sheet as the pause modal opens, before its Controls page can draw.
     -- CTR image construction reads from SD and can stall a visible frame.
     self:warm_atlases({ "gamepad_ui_3ds" })
-    self.dragging = nil
+    self:drop_drag()
     self._pause_save_error = nil
     self._pause_continue_rect = nil
     self._pause_new_run_rect = nil
@@ -3010,6 +3164,15 @@ function Game:enter_pause_menu()
     self._pause_joker_display_rect = nil
     self._pause_skip_tutorial_rect = nil
     self._pause_focus_index = 1
+    -- Check-point on the way in rather than on the way out. Leaving pause used to re-enter
+    -- the previous state, which is an autosave state, so every unpause cost a full save
+    -- (~140 ms, or over a second on a card in the slow state of issue #94). Saving here
+    -- captures the same moment, at a point where a stall reads as the menu opening, and lets
+    -- anything still deferred go out with it.
+    if self.STATE ~= self.STATES.PAUSED then
+        self:autosave_run()
+    end
+    self:flush_pending_saves()
     self:set_state(self.STATES.PAUSED)
     return true
 end
@@ -3440,7 +3603,8 @@ function Game:exit_pause_menu()
     self._pause_controls_reset_rect = nil
     self._pause_speed_rects = {}
     self:_clear_pause_sliders()
-    self:set_state(resume)
+    -- Already check-pointed on the way into pause; nothing in the run moved since.
+    self:set_state(resume, { skip_autosave = true })
     return true
 end
 
@@ -3552,7 +3716,7 @@ function Game:save_active_profile()
         names[i] = self:get_profile_name(i)
     end
     local encoded = "return " .. serialize_lua_value({ profile = self:get_profile_id(), names = names })
-    local ok = love.filesystem.write(ACTIVE_PROFILE_PATH, encoded)
+    local ok = SaveIO.write(ACTIVE_PROFILE_PATH, encoded)
     return ok and true or false
 end
 
@@ -3619,8 +3783,9 @@ function Game:delete_profile(profile_id)
     end
 
     if love and love.filesystem and love.filesystem.remove then
-        love.filesystem.remove(self:settings_path_for_profile(id))
-        love.filesystem.remove(self:run_save_path_for_profile(id))
+        self:drop_pending_run_save(self:run_save_path_for_profile(id))
+        SaveIO.remove(self:settings_path_for_profile(id))
+        SaveIO.remove(self:run_save_path_for_profile(id))
         -- The run save just went away by a route `clear_run_snapshot` never saw.
         self:forget_saved_run()
     end
@@ -3665,7 +3830,7 @@ function Game:write_profile_settings(profile_id, settings)
     end
     love.filesystem.createDirectory(RUN_SAVE_DIR)
     local encoded = "return " .. serialize_lua_value(self:normalize_settings(settings))
-    local ok = love.filesystem.write(self:settings_path_for_profile(id), encoded)
+    local ok = SaveIO.write(self:settings_path_for_profile(id), encoded)
     return ok and true or false
 end
 
@@ -3975,13 +4140,32 @@ function Game:set_language(language)
     return true
 end
 
-function Game:save_settings()
+--- Whether a settings write requested now should wait for the next check-point instead.
+---
+--- Mid-run the profile is rewritten by discoveries, unlocks and career stats, each of which
+--- used to write the whole file on the spot: issue #94 measured 203-222 ms per new item, and
+--- opening a pack on a young profile can discover several in a row. During play those writes
+--- are coalesced and go out with the next run check-point (`flush_pending_saves`), or on
+--- pause, the end of the run, the main menu or quit. On the pause menu and outside a run --
+--- where the player is changing settings and expects them kept -- the write is immediate.
+function Game:should_defer_settings_save()
+    return self.STAGES ~= nil and self.STAGE == self.STAGES.RUN
+        and self.STATES ~= nil and self.STATE ~= self.STATES.PAUSED
+end
+
+---@param opts? { now?: boolean } `now` writes even when a write would normally be deferred.
+function Game:save_settings(opts)
+    if not (opts and opts.now) and self:should_defer_settings_save() then
+        self._settings_save_pending = true
+        return true
+    end
+    self._settings_save_pending = nil
     if not (love and love.filesystem and love.filesystem.write and love.filesystem.createDirectory) then
         return false
     end
     love.filesystem.createDirectory(RUN_SAVE_DIR)
     local encoded = "return " .. serialize_lua_value(self:snapshot_settings())
-    local ok, err = love.filesystem.write(self:settings_save_path(), encoded)
+    local ok, err = SaveIO.write(self:settings_save_path(), encoded)
     if not ok then
         return false, tostring(err or "write_failed")
     end
@@ -4279,10 +4463,8 @@ end
 --- for the suit being edited; nothing changes until Set, so browsing never redraws a run.
 
 --- The preview is three live playing cards, not three sprites, so it moves the way a hand does:
---- the same idle sway as `Hand:apply_idle_sway` (`hand.lua`), the same spring, juice on a tap,
+--- the same idle bob as `Hand:apply_idle_sway` (`hand.lua`), the same spring, juice on a tap,
 --- and a real flip when the choice changes, with the art swapping edge-on as a card turned over.
-local ART_SWAY_R_AMP = 0.02
-local ART_SWAY_R_RATE = 2
 local ART_SWAY_Y_AMP = 0.03 * CardArt.CELL_H / (2.4 * 47 / 41) -- the hand's units, in px
 local ART_SWAY_Y_RATE = 0.666
 local ART_SWAY_PHASE_PER_PX = 20 / 320
@@ -4380,7 +4562,6 @@ function Game:update_card_art_preview(dt)
         local base = card._art_base
         if base then
             local phase = base.x * ART_SWAY_PHASE_PER_PX
-            card.T.r = ART_SWAY_R_AMP * math.sin(ART_SWAY_R_RATE * t + phase)
             card.T.y = base.y + ART_SWAY_Y_AMP * math.sin(ART_SWAY_Y_RATE * t + phase)
         end
         card:update(dt)
@@ -4823,7 +5004,7 @@ function Game:enter_deck_view()
     if self._deck_view_open or not self:can_open_deck_view() then return false end
     -- One overlay at a time: both are modal and both own the touch screen.
     self:exit_run_info()
-    self.dragging = nil
+    self:drop_drag()
     self.active_tooltip_card = nil
     self._deck_view_open = true
     DeckViewUI.build(self)
@@ -4832,7 +5013,7 @@ end
 
 function Game:exit_deck_view()
     if not self._deck_view_open then return false end
-    self.dragging = nil
+    self:drop_drag()
     self.active_tooltip_card = nil
     DeckViewUI.destroy(self)
     self._deck_view_open = false
@@ -4855,7 +5036,7 @@ end
 function Game:enter_run_info()
     if self._run_info_open or not self:can_open_deck_view() then return false end
     self:exit_deck_view()
-    self.dragging = nil
+    self:drop_drag()
     self.active_tooltip_card = nil
     self._run_info_open = true
     return true
@@ -4922,10 +5103,16 @@ function Game:forget_saved_run()
 end
 
 function Game:clear_run_snapshot()
+    -- A deferred autosave landing after this would bring a finished run back. The memo
+    -- counted that save as written, so it has to ask the card again.
+    if self._pending_run_save then
+        self:drop_pending_run_save()
+        self:forget_saved_run()
+    end
     if not (love and love.filesystem and love.filesystem.remove) then return false end
     if not self:has_saved_run() then return true end
     local path = self:run_save_path()
-    local removed = love.filesystem.remove(path) and true or false
+    local removed = SaveIO.remove(path)
     self:note_saved_run(path, not removed)
     return removed
 end
@@ -5026,6 +5213,8 @@ function Game:build_run_snapshot()
         current_blind_reward = tonumber(self.current_blind_reward) or 0,
         current_blind_name = tostring(self.current_blind_name or "Small Blind"),
         current_boss_blind_id = self.current_boss_blind_id,
+        starting_deck_size = tonumber(self.STARTING_DECK_SIZE),
+        run_max_jokers = tonumber(self.run_max_jokers),
         bosses_used_this_cycle = self:serialize_bosses_used_cycle(),
         _last_completed_blind_was_boss = self._last_completed_blind_was_boss == true,
         hand_size_delta_spectral = tonumber(self.hand_size_delta_spectral) or 0,
@@ -5097,15 +5286,15 @@ function Game:build_run_snapshot()
     }
 end
 
-function Game:write_run_snapshot(snapshot)
-    if type(snapshot) ~= "table" then return false, "invalid_snapshot" end
+--- Write an already-encoded run save to `path` now.
+---@return boolean ok
+---@return string|nil err
+function Game:write_encoded_run_save(path, encoded)
     if not (love and love.filesystem and love.filesystem.write and love.filesystem.createDirectory) then
         return false, "filesystem_unavailable"
     end
     love.filesystem.createDirectory(RUN_SAVE_DIR)
-    local encoded = "return " .. serialize_lua_value(snapshot)
-    local path = self:run_save_path()
-    local ok, err = love.filesystem.write(path, encoded)
+    local ok, err = SaveIO.write(path, encoded)
     if not ok then
         return false, tostring(err or "write_failed")
     end
@@ -5113,7 +5302,77 @@ function Game:write_run_snapshot(snapshot)
     return true
 end
 
+--- Write `snapshot` as the active profile's run save, now. Supersedes any deferred autosave,
+--- which holds an older moment and must not land on top of this one.
+function Game:write_run_snapshot(snapshot)
+    if type(snapshot) ~= "table" then return false, "invalid_snapshot" end
+    local path = self:run_save_path()
+    self:drop_pending_run_save(path)
+    return self:write_encoded_run_save(path, "return " .. serialize_lua_value(snapshot))
+end
+
+--- How long a check-point's write waits after the check-point itself. The state change that
+--- triggers an autosave also switches the music, and opening the new track's decoder already
+--- costs that frame ~0.3 s on an Old 3DS (issue #94). Stacking the card write on the same
+--- frame doubled the stall and starved the audio stream; a short delay puts it on a frame of
+--- its own. The snapshot is still taken at the check-point, so what lands is that moment.
+local AUTOSAVE_WRITE_DELAY = 0.6
+
+--- Hold an encoded run save for `AUTOSAVE_WRITE_DELAY`. A newer request replaces an older one,
+--- so a burst of check-points writes once.
+function Game:queue_run_save(path, encoded)
+    self._pending_run_save = { path = path, data = encoded }
+    self._pending_save_timer = AUTOSAVE_WRITE_DELAY
+    -- The file is as good as there: Continue and the like should see it already.
+    self:note_saved_run(path, true)
+end
+
+--- Forget a deferred run save without writing it. With `path`, only one aimed at that file.
+function Game:drop_pending_run_save(path)
+    local pending = self._pending_run_save
+    if pending and (path == nil or pending.path == path) then
+        self._pending_run_save = nil
+        self._pending_save_timer = nil
+    end
+end
+
+---@return boolean pending Whether a run save or settings write is waiting to go out.
+function Game:has_pending_saves()
+    return self._pending_run_save ~= nil or self._settings_save_pending == true
+end
+
+--- Count down a deferred run save on wall time. Called from `Game:update` ahead of its
+--- early-outs, so a screen wipe cannot hold a save back.
+function Game:update_pending_saves(real_dt)
+    local t = self._pending_save_timer
+    if not t then return end
+    t = t - (tonumber(real_dt) or 0)
+    if t > 0 then
+        self._pending_save_timer = t
+        return
+    end
+    self:flush_pending_saves()
+end
+
+--- Write everything deferred, now: the held run save, then a coalesced settings write.
+---@return boolean ok false when a write failed.
+function Game:flush_pending_saves()
+    local ok = true
+    local pending = self._pending_run_save
+    self._pending_run_save = nil
+    self._pending_save_timer = nil
+    if pending then
+        ok = self:write_encoded_run_save(pending.path, pending.data) and ok
+    end
+    if self._settings_save_pending then
+        ok = (self:save_settings({ now = true }) == true) and ok
+    end
+    return ok
+end
+
 function Game:read_run_snapshot()
+    -- The newest check-point may still be waiting on its timer.
+    if self._pending_run_save then self:flush_pending_saves() end
     if not self:has_saved_run() then return nil, "missing" end
     if not (love and love.filesystem and love.filesystem.load) then
         return nil, "filesystem_unavailable"
@@ -5157,7 +5416,7 @@ function Game:load_run_snapshot(snapshot)
         self.hand:clear()
     end
     self.pending_discard = {}
-    self.dragging = nil
+    self:drop_drag()
     self.active_tooltip_card = nil
     self.active_tooltip_joker = nil
     self.active_tooltip_consumable_index = nil
@@ -5223,6 +5482,10 @@ function Game:load_run_snapshot(snapshot)
     self.current_blind_reward = tonumber(snapshot.current_blind_reward) or 0
     self.current_blind_name = snapshot.current_blind_name or "Small Blind"
     self.current_boss_blind_id = snapshot.current_boss_blind_id
+    -- Older saves did not record it; 52 is what they were measured against.
+    self.STARTING_DECK_SIZE = tonumber(snapshot.starting_deck_size) or 52
+    -- Restoring re-adds the Jokers, which raises this as it goes; the saved value is the truth.
+    self._restored_run_max_jokers = tonumber(snapshot.run_max_jokers)
     self:apply_bosses_used_cycle(snapshot.bosses_used_this_cycle)
     self._last_completed_blind_was_boss = snapshot._last_completed_blind_was_boss == true
     self.hand_size_delta_spectral = tonumber(snapshot.hand_size_delta_spectral) or 0
@@ -5444,6 +5707,22 @@ function Game:load_run_snapshot(snapshot)
         self:boss_on_hand_refilled(true)
     end
 
+    -- The same gap for an Arcana or Spectral Pack. Its check-point is taken as the pack opens,
+    -- before the burst deals the preview hand, and a restore skips the burst -- so a run
+    -- closed mid-pack came back to a pack whose hand-targeting cards had no hand to target
+    -- (issue #80). Deal it the way `_release_booster_pack` does.
+    local sess = self.booster_session
+    if resume_state == self.STATES.OPEN_BOOSTER and sess and sess.hand_for_tarot and self.hand
+        and #(self.hand.cards or {}) == 0 and #(self.hand._draw_queue or {}) == 0
+        and self.deck and not self.deck:empty() then
+        self.hand:fill_from_deck()
+        self:init_booster_gamepad_nav()
+    end
+
+    -- Older saves did not keep it; the row as restored is the best that can be said.
+    self.run_max_jokers = math.max(tonumber(self._restored_run_max_jokers) or 0, #(self.jokers or {}))
+    self._restored_run_max_jokers = nil
+
     self._restoring_run_snapshot = nil
     return true
 end
@@ -5529,17 +5808,23 @@ function Game:start_new_run_from_main_menu()
     end)
 end
 
---- Write a run snapshot if one makes sense right now. Quiet by design: a failed autosave
+--- Check-point the run if one makes sense right now. Quiet by design: a failed autosave
 --- must never interrupt play, and the next checkpoint will try again.
----@return boolean written
+---
+--- The snapshot is taken and encoded here, so the save describes this exact moment; only the
+--- card write is deferred (`queue_run_save`). It goes out `AUTOSAVE_WRITE_DELAY` later, or
+--- sooner if the game pauses, ends the run, leaves for the menu or quits.
+---@return boolean queued
 function Game:autosave_run()
     if self.STAGE ~= self.STAGES.RUN then return false end
     -- Loading a run replays state transitions; do not write back over the file mid-restore.
     if self._restoring_run_snapshot == true then return false end
     if self:is_hand_scoring_active() then return false end
     if type(self.build_run_snapshot) ~= "function" then return false end
-    local ok = self:write_run_snapshot(self:build_run_snapshot())
-    return ok == true
+    local snapshot = self:build_run_snapshot()
+    if type(snapshot) ~= "table" then return false end
+    self:queue_run_save(self:run_save_path(), "return " .. serialize_lua_value(snapshot))
+    return true
 end
 
 function Game:enter_main_menu_deck_select()
@@ -5582,13 +5867,19 @@ end
 
 function Game:get_base_requirement_for_ante(ante)
     local base_table = self.BASE_REQUIREMENT_BY_ANTE or {}
-    local requested_ante = math.max(1, tonumber(ante) or 1)
     local stake_offset = tonumber(self._stake_ante_mult) or 0
     local max_ante = 8
     local deckMult = tonumber(self.deck_ante_scaling) or 1
     if self.deck_ante_scaling == nil and self._deck_special == "plasma" then
         deckMult = 2
     end
+    -- Below Ante 1 (Hieroglyph, Petroglyph) the base is a flat 100 at every stake
+    -- (`misc_functions.lua`, `get_blind_amount`: `if ante < 1 then return 100 end`), so the
+    -- blinds read 100/150/200. Clamping to Ante 1 gave them Ante 1's targets (issue #80).
+    if (tonumber(ante) or 1) < 1 then
+        return 100 * deckMult
+    end
+    local requested_ante = math.max(1, tonumber(ante) or 1)
     local table_ante = requested_ante + (max_ante + 1) * stake_offset
     if base_table[table_ante] and requested_ante <= max_ante then
         return tonumber(base_table[table_ante] * deckMult) or 0
@@ -5726,7 +6017,12 @@ function Game:get_boss_blind_prototype()
     local key = self.current_boss_blind_id
     if not key or not self.P_BLINDS or not self.P_BLINDS[key] then
         key = self:roll_boss_blind()
-    else
+    elseif not self._last_completed_blind_was_boss then
+        -- Not for a Boss just beaten: the ante has already gone up by the time the cash-out
+        -- and shop ask after it, and on Ante 7 -> 8 (no ordinary bosses) or 8 -> 9 (no
+        -- showdowns) the check below would swap the beaten Boss for another one on screen,
+        -- and spend that one's place in the cycle doing it (issue #80). The next ante's
+        -- Boss is rolled once the shop is left.
         local proto = self.P_BLINDS[key]
         if not self:is_boss_blind_allowed_for_ante(proto, self.ante) then
             key = self:roll_boss_blind({ exclude_current = true })
@@ -6085,7 +6381,11 @@ function Game:draw()
     -- thing on screen that says the card is chosen - opening a drawer read as the game
     -- deselecting the hand. The row still covers the rest of the fan, which is the point of
     -- pulling it down; the selection comes out on top of it.
-    local rows_pulled = (self.jokers_on_bottom == true) or (self.consumables_on_bottom == true)
+    -- Only while playing a hand. In a pack the hand sits higher, level with the pulled-down
+    -- row itself, so a lifted card would cover the very Jokers and consumables the player
+    -- pulled down to look at (issue #80).
+    local rows_pulled = self.STATE == self.STATES.SELECTING_HAND
+        and ((self.jokers_on_bottom == true) or (self.consumables_on_bottom == true))
     if self.hand and self.hand.card_nodes and self.STATE ~= self.STATES.SHOP then
         for _, hn in ipairs(self.hand.card_nodes) do
             if hn and hn.draw and not (rows_pulled and hn.selected) then hn:draw() end
@@ -6343,7 +6643,7 @@ function Game:_draw_shop_voucher_tooltip()
     if type(offer) ~= "table" or type(rect) ~= "table" then return end
     local title = tostring(I18N.content_name("voucher", offer.id, offer.name or "Voucher"))
     local desc = tostring(I18N.content_text("voucher", offer.id, offer.description or ""))
-    local font = (self.FONTS and self.FONTS.PIXEL and self.FONTS.PIXEL.SMALL) or love.graphics.getFont()
+    local font = (self.FONTS and self.FONTS.PIXEL and self.FONTS.PIXEL.TOOLTIP) or love.graphics.getFont()
     local resolved = TooltipDraw.resolved_lines_from_multiline(desc)
     TooltipDraw.draw_tooltip_layout(font, title, resolved, rect.x, rect.y, rect.w, rect.h)
 end
@@ -6353,7 +6653,7 @@ function Game:_draw_shop_booster_tooltip(offer, rect)
     local title = tostring(offer.pack and BoosterPackUI.pack_name(offer.pack, offer.size)
         or offer.name or I18N.text("booster.title", nil, "Booster Pack"))
     local desc = BoosterPackUI.shop_tooltip_description(offer)
-    local font = (self.FONTS and self.FONTS.PIXEL and self.FONTS.PIXEL.SMALL) or love.graphics.getFont()
+    local font = (self.FONTS and self.FONTS.PIXEL and self.FONTS.PIXEL.TOOLTIP) or love.graphics.getFont()
     local resolved = TooltipDraw.resolved_lines_from_multiline(desc)
     TooltipDraw.draw_tooltip_layout(font, title, resolved, rect.x, rect.y, rect.w, rect.h)
 end
@@ -6538,12 +6838,14 @@ function Game:hand_ready_for_tarot_selection()
     return true
 end
 
---- Spectrals that destroy random cards held in hand. They need a dealt hand, and more than one
---- card in it, so they cannot be spent in the shop for their payout alone (`card.lua`,
---- `can_use_consumeable`).
+--- Spectrals that work on the cards held in hand: the four that destroy random cards, and Sigil
+--- and Ouija, which convert the whole hand. They need a dealt hand, and more than one card in
+--- it, so they cannot be spent in the shop for their payout alone -- or, for the last two, for
+--- nothing at all (`card.lua`, `can_use_consumeable`).
 local HAND_DESTROYING_SPECTRALS = {
     spectral_familiar = true, spectral_grim = true,
     spectral_incantation = true, spectral_immolate = true,
+    spectral_sigil = true, spectral_ouija = true,
 }
 
 ---@return boolean false when `sid` destroys cards in hand and there is no hand to destroy from
@@ -7301,14 +7603,14 @@ function Game:_apply_consumable_effect(c)
             local jid = self:_pick_joker_id_shop_rarity_distribution(
                 function() return 1 end, "wra", nil, 3, false)
             if jid and self:joker_has_room_for_new("base") then
-                self:add_joker_by_def(jid)
+                self:add_created_joker(jid, "wra")
             end
             self.money = 0
         elseif id == "spectral_soul" then
             local jid = self:_pick_joker_id_shop_rarity_distribution(
                 function() return 1 end, "sou", nil, 4, true)
             if jid and self:joker_has_room_for_new("base") then
-                self:add_joker_by_def(jid)
+                self:add_created_joker(jid, "sou")
             end
         elseif id == "spectral_sigil" then
             if hand and hand.card_nodes and #hand.card_nodes > 0 then
@@ -7582,7 +7884,7 @@ function Game:_apply_consumable_effect(c)
     elseif id == "tarot_judgement" then
         local jid = self:_pick_joker_id_shop_rarity_distribution(
             function() return 1 end, "jud")
-        if jid then self:add_joker_by_def(jid) end
+        if jid then self:add_created_joker(jid, "jud") end
     end
 
     self:record_consumable_use_id(id)
@@ -7828,12 +8130,19 @@ function Game:draw_blind_chip_sprite(sprite_row, center_x, center_y, scale)
     local sprite_index = (blind_row * frames_per_blind) + frame
     local quad, cell_w, cell_h = self:atlas_cell_quad(atlas, sprite_index)
     if not quad then return end
-    local s = scale or 1
+    -- Callers size the chip by eye (1.05, 1.1); at those scales the nearest filter doubles every
+    -- tenth row of the chip's lettering. Whole scales and a whole-pixel corner keep it even.
+    local s = PixelGrid.art_scale(scale or 1)
     love.graphics.setColor(1, 1, 1, 1)
-    love.graphics.draw(atlas.image, quad, center_x - (cell_w * s * 0.5), center_y - (cell_h * s * 0.5), 0, s, s)
+    love.graphics.draw(atlas.image, quad, PixelGrid.snap(center_x - cell_w * s * 0.5),
+        PixelGrid.snap(center_y - cell_h * s * 0.5), 0, s, s)
 end
 
 function Game:draw_blind_chip_anim(blind_index, center_x, center_y, scale)
+    local juice = self._blind_chip_juice_state
+    if juice and juice.juice_scale and tonumber(blind_index) == tonumber(self.current_blind_index) then
+        scale = (tonumber(scale) or 1) * juice.juice_scale
+    end
     local blind_row = tonumber(self:get_blind_sprite_index(blind_index)) or 0
     self:draw_blind_chip_sprite(blind_row, center_x, center_y, scale)
 end
@@ -8037,12 +8346,15 @@ function Game:draw_bottom_blind_select()
         end
         local card_h = 232 - y
 
+        -- Radius 6, not 4: the 3 px frame sits inside the panel, so its inner corner keeps a
+        -- radius of 3. At 4 it was 1 and read as square where the frame matches the backdrop
+        -- (Small Blind's blue).
         love.graphics.setColor(card_color)
-        love.graphics.rectangle("fill", x, y, card_w, card_h, 4, 4)
+        love.graphics.rectangle("fill", x, y, card_w, card_h, 6, 6)
         local blind_color = self:get_blind_color(i) or self.C.BLOCK.BACK
         love.graphics.setColor(blind_color)
         love.graphics.setLineWidth(3)
-        love.graphics.rectangle("line", x, y, card_w, card_h, 4, 4)
+        PixelGrid.outline(x, y, card_w, card_h, 6)
 
 
         local padding = 16
@@ -8088,11 +8400,12 @@ function Game:draw_bottom_blind_select()
                 love.graphics.setColor(self.C.WHITE)
                 love.graphics.setFont(effect_font)
                 love.graphics.push()
-                love.graphics.translate(x + (card_w - text_w * scale) / 2, y + 98)
+                -- Whole pixels at the usual scale of 1: fonts are sampled linearly on hardware.
+                love.graphics.translate(math.floor(x + (card_w - text_w * scale) / 2 + 0.5), y + 98)
                 love.graphics.scale(scale, scale)
                 for line_index, line in ipairs(lines) do
                     local line_w = effect_font:getWidth(line)
-                    love.graphics.print(line, (text_w - line_w) / 2, (line_index - 1) * effect_font:getHeight())
+                    love.graphics.print(line, math.floor((text_w - line_w) / 2), (line_index - 1) * effect_font:getHeight())
                 end
                 love.graphics.pop()
                 scorePosY = 98 + math.ceil(block_h * scale) + 4
@@ -8120,18 +8433,9 @@ function Game:draw_bottom_blind_select()
         self._blind_select_tap_rects[i] = { x = btn_x, y = btn_y, w = selectWidth, h = selectHeight }
 
         love.graphics.setColor(self.C.WHITE)
-        love.graphics.setFont(self.FONTS.PIXEL.SMALL)
-        local tx = x + math.floor(card_w / 2) - math.floor(selectWidth / 2)
-        local select_prompt_w = 0
-        if selectable and self:gamepad_focus_visible() then
-            if self:draw_button_pip(self:get_button_for_role("confirm"), tx + 3, btn_y + math.floor((selectHeight - 13)/2), 12) then
-                select_prompt_w = 17
-            end
-        end
-        local select_label_w = selectWidth - select_prompt_w - 4
-        local select_font = Fonts.fit(self, self.FONTS.PIXEL.SMALL, selectText, select_label_w)
-        love.graphics.setFont(select_font)
-        love.graphics.printf(selectText, tx + select_prompt_w + 2, btn_y + math.floor((selectHeight-select_font:getHeight())/2), select_label_w, "center")
+        TopUI.button_caption(selectText, selectable and self:get_button_for_role("confirm") or nil,
+            btn_x, btn_y, selectWidth, selectHeight, self.FONTS.PIXEL.LABEL)
+        local tx
 
         -- Wide enough for the longest boss name ("Crimson Heart"), which overran the old 70 px
         -- pill. The card's inner border sits at x+8..x+90, so this keeps a 4 px margin inside it.
@@ -8139,11 +8443,13 @@ function Game:draw_bottom_blind_select()
         local label = self:get_blind_display_name(i)
         love.graphics.setColor(blind_color)
         tx = x + math.floor(card_w / 2) - math.floor(blindWidth / 2) + 2
-        love.graphics.rectangle("fill", tx, btn_y + selectHeight + 8, blindWidth - 4, selectHeight, 4, 4)
+        local pill_y = btn_y + selectHeight + 8
+        love.graphics.rectangle("fill", tx, pill_y, blindWidth - 4, selectHeight, 4, 4)
 
+        -- Centred in the pill as drawn (blindWidth - 4), not in blindWidth, which put every name
+        -- 2 px right of centre.
         love.graphics.setColor(self.C.WHITE)
-        love.graphics.setFont(Fonts.fit(self, self.FONTS.PIXEL.SMALL, label, blindWidth - 4))
-        love.graphics.printf(label, tx, btn_y + selectHeight + 8 + 2, blindWidth, "center")
+        TopUI.button_caption(label, nil, tx, pill_y, blindWidth - 4, selectHeight, self.FONTS.PIXEL.SMALL)
         love.graphics.setFont(self.FONTS.PIXEL.SMALL)
         self:draw_blind_chip_anim(i, x + math.floor(card_w / 2), y + 80, 1.1)
         self._blind_info_tap_rects[i] = {
@@ -8162,22 +8468,32 @@ function Game:draw_bottom_blind_select()
         tx = x + math.floor((card_w - scoreWidth) / 2)
         love.graphics.rectangle("fill", tx, y + scorePosY + 2, scoreWidth, scoreHeight, 4, 4)
 
-        local ty = y + scorePosY + 5
+        -- Three rows laid out by their letters: label, target, reward. The target is the number
+        -- the player is here to read, so it gets the PRICE face (11 px capitals, up from SMALL's
+        -- 7); the box keeps its height.
+        local _, label_ink = Fonts.ink(self, text_font)
+        local req_font = Fonts.fit(self, self.FONTS.PIXEL.PRICE, NumberFormat.format(math.floor(tonumber(target) or 0)), scoreWidth - 4)
+        local _, req_ink = Fonts.ink(self, req_font)
+        local row_gap = 4
+        local rows_h = label_ink + row_gap + req_ink + row_gap + label_ink
+        local ty = y + scorePosY + 2 + math.floor((scoreHeight - rows_h) / 2)
         love.graphics.setColor(self.C.WHITE)
         TopUI.center_text_juiced(I18N.text("blind.score_at_least", nil, "Score at Least"),
-            tx + 2, ty, scoreWidth - 4, text_font:getHeight())
+            tx + 2, ty, scoreWidth - 4, label_ink)
         love.graphics.setColor(self.C.RED)
         local req = NumberFormat.format(math.floor(tonumber(target) or 0))
-        love.graphics.setFont(Fonts.fit(self, text_font, req, scoreWidth - 4))
-        TopUI.center_text_juiced(req, tx + 2, ty + line_step, scoreWidth - 4, text_font:getHeight())
+        love.graphics.setFont(req_font)
+        TopUI.center_text_juiced(req, tx + 2, ty + label_ink + row_gap, scoreWidth - 4, req_ink)
         love.graphics.setFont(text_font)
 
         local reward_label = I18N.text("blind.reward", nil, "Reward: ")
         local money = TopUI:cached_reward_pips(reward)
         local total_w = text_font:getWidth(reward_label .. money)
         local scale = math.min(1, (scoreWidth - 4) / math.max(1, total_w))
+        local reward_row_y = ty + label_ink + row_gap + req_ink + row_gap
         love.graphics.push()
-        love.graphics.translate(tx + (scoreWidth - total_w * scale) / 2, ty + 2 * line_step)
+        love.graphics.translate(math.floor(tx + (scoreWidth - total_w * scale) / 2 + 0.5),
+            Fonts.centre_y(self, text_font, reward_row_y, label_ink))
         love.graphics.scale(scale, scale)
         love.graphics.setColor(self.C.WHITE)
         love.graphics.print(reward_label, 0, 0)
@@ -8192,13 +8508,17 @@ function Game:draw_bottom_blind_select()
             love.graphics.setColor(self.C.WHITE)
             local or_text = I18N.t("common.or")
             local w = love.graphics.getFont():getWidth(or_text)
-            love.graphics.print(or_text, tx + math.floor(blindWidth/2) - math.floor(w/2) + 4, ty + scoreHeight - 1)
+            -- Centred on the score box above it and in the gap down to the skip box.
+            local score_bottom = y + scorePosY + 2 + scoreHeight
+            local or_gap = text_font:getHeight() + 5
+            love.graphics.print(or_text, tx + math.floor((scoreWidth - w) / 2 + 0.5),
+                Fonts.centre_y(self, text_font, score_bottom, or_gap))
 
             -- Skip Box
             local p = 4
             local sx = x + p
             local sw = card_w - 2 * p
-            local sy = ty + scoreHeight + text_font:getHeight() + 2
+            local sy = score_bottom + or_gap
             local sh = 24 + 2 * p
             love.graphics.setColor(self.C.BLOCK.BACK)
             love.graphics.rectangle("fill", sx, sy, sw, sh, 4, 4)
@@ -8240,18 +8560,9 @@ function Game:draw_bottom_blind_select()
             self._blind_skip_tap_rects = self._blind_skip_tap_rects or {}
             self._blind_skip_tap_rects[i] = { x = buttonX, y = buttonY, w = buttonW, h = buttonH, blind_index = i }
             love.graphics.setColor(self.C.WHITE)
-            local buttonText = I18N.text("blind.skip_short", nil, "Skip")
-            local prompt_w = 0
-            if can_skip and self:gamepad_focus_visible() then
-                local button = self:get_button_for_role("cancel")
-                if self:draw_button_pip(button, buttonX + 3, buttonY + math.floor((buttonH - 13) / 2), 12) then
-                    prompt_w = 17
-                end
-            end
-            local label_w = buttonW - prompt_w - 4
-            local button_font = Fonts.fit(self, self.FONTS.PIXEL.SMALL, buttonText, label_w)
-            love.graphics.setFont(button_font)
-            love.graphics.print(buttonText, buttonX + prompt_w + 2 + math.floor((label_w - button_font:getWidth(buttonText))/2), buttonY + math.floor((buttonH - button_font:getHeight())/2))
+            TopUI.button_caption(I18N.text("blind.skip_short", nil, "Skip"),
+                can_skip and self:get_button_for_role("cancel") or nil,
+                buttonX, buttonY, buttonW, buttonH, self.FONTS.PIXEL.LABEL)
             love.graphics.setFont(self.FONTS.PIXEL.SMALL)
 
             love.graphics.pop()
@@ -8324,7 +8635,7 @@ function Game:_draw_blind_info_tooltip()
     if not rect then return end
     local title = self:get_blind_display_name(blind_index)
     local desc = self:get_blind_description(blind_index)
-    local font = (self.FONTS and self.FONTS.PIXEL and self.FONTS.PIXEL.SMALL) or love.graphics.getFont()
+    local font = (self.FONTS and self.FONTS.PIXEL and self.FONTS.PIXEL.TOOLTIP) or love.graphics.getFont()
     local resolved = TooltipDraw.resolved_lines_from_multiline(desc)
     TooltipDraw.draw_tooltip_layout(font, title, resolved, rect.x, rect.y, rect.w, rect.h)
 end
@@ -8339,7 +8650,7 @@ function Game:_draw_skip_tag_tooltip()
     if not info or not rect then return end
     local title = tostring(info.name or I18N.text("term.tag", nil, "Tag"))
     local desc = tostring(info.description or "")
-    local font = (self.FONTS and self.FONTS.PIXEL and self.FONTS.PIXEL.SMALL) or love.graphics.getFont()
+    local font = (self.FONTS and self.FONTS.PIXEL and self.FONTS.PIXEL.TOOLTIP) or love.graphics.getFont()
     local resolved = TooltipDraw.resolved_lines_from_multiline(desc)
     TooltipDraw.draw_tooltip_layout(font, title, resolved, rect.x, rect.y, rect.w, rect.h)
 end
@@ -8448,7 +8759,7 @@ function Game:draw_bottom_pause()
         if focused then
             love.graphics.setColor(1, 1, 1, 1)
             love.graphics.setLineWidth(2)
-            love.graphics.rectangle("line", r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1)
+            PixelGrid.outline(r.x, r.y, r.w, r.h)
         end
         love.graphics.setColor(self.C.WHITE)
         local btn_font = (r.h and r.h <= 20) and self.FONTS.PIXEL.SMALL or self.FONTS.PIXEL.MEDIUM
@@ -8469,7 +8780,7 @@ function Game:draw_bottom_pause()
         if focused or listening then
             love.graphics.setColor(1, 1, 1, 1)
             love.graphics.setLineWidth(2)
-            love.graphics.rectangle("line", r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1)
+            PixelGrid.outline(r.x, r.y, r.w, r.h)
         end
         love.graphics.setFont(self.FONTS.PIXEL.SMALL)
         love.graphics.setColor(self.C.WHITE)
@@ -8817,7 +9128,7 @@ function Game:draw_bottom_pause()
                 local r = self._art_carousel_rect
                 love.graphics.setColor(1, 1, 1, 1)
                 love.graphics.setLineWidth(2)
-                love.graphics.rectangle("line", r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1)
+                PixelGrid.outline(r.x, r.y, r.w, r.h)
             end
 
             love.graphics.setFont(self.FONTS.PIXEL.SMALL)
@@ -8834,7 +9145,7 @@ function Game:draw_bottom_pause()
             local bx, by = cr.x + 6, cr.y + math.floor((cr.h - box) / 2)
             love.graphics.setColor(self.C.WHITE)
             love.graphics.setLineWidth(1)
-            love.graphics.rectangle("line", bx + 0.5, by + 0.5, box - 1, box - 1)
+            PixelGrid.outline(bx, by, box, box)
             if contrast then
                 love.graphics.setColor(self.C.GREEN)
                 love.graphics.rectangle("fill", bx + 2, by + 2, box - 4, box - 4)
@@ -8883,7 +9194,7 @@ function Game:draw_bottom_pause()
                 if is_pause_focused("speed", i) then
                     love.graphics.setColor(1, 1, 1, 1)
                     love.graphics.setLineWidth(2)
-                    love.graphics.rectangle("line", rx + 0.5, sb_y + 0.5, sb_w - 1, sb_h - 1)
+                    PixelGrid.outline(rx, sb_y, sb_w, sb_h)
                 end
             end
 
@@ -9042,7 +9353,7 @@ end
 
 --- Tear down run objects and textures before returning to the main menu.
 function Game:clear_run_assets_for_main_menu()
-    self.dragging = nil
+    self:drop_drag()
     self:clear_bottom_tooltips()
 
     if self.booster_session then
@@ -9172,6 +9483,8 @@ function Game:clear_run_assets_for_main_menu()
 end
 
 function Game:enter_main_menu()
+    -- Anything deferred belongs to the run being left, and to this profile.
+    self:flush_pending_saves()
     self.STAGE = self.STAGES.MAIN_MENU
     self._menu_sub_state = "main"
     self._menu_page = "main"
@@ -9801,6 +10114,8 @@ function Game:update(dt, real_dt)
     -- lift. While it holds the frame it is running the run build a chunk at a time and nothing
     -- underneath should animate or read half-built state -- the reference holds
     -- `G.SETTINGS.paused` across the same span (`button_callbacks.lua:2959`).
+    -- Ahead of every early-out below: a deferred save must go out on time under a wipe too.
+    self:update_pending_saves(real_dt)
     if ScreenWipe.update(self, real_dt) then
         return
     end
@@ -9878,6 +10193,9 @@ function Game:update(dt, real_dt)
         local pending = self._pending_round_win_eval
         self._pending_round_win_eval = nil
         self:_finish_round_win_eval(pending.ctx, pending.hands_left)
+    end
+    if self._blind_chip_juice_state and self._blind_chip_juice_state.juice and Moveable then
+        Moveable.update_juice(self._blind_chip_juice_state, real_dt or dt)
     end
     if self._nope_sfx_timer then
         self._nope_sfx_timer = self._nope_sfx_timer - dt
@@ -10849,6 +11167,8 @@ function Game:add_joker_by_def(def_id, create_params, arrive_from)
     self:apply_joker_shared_picks_to_joker(j)
     table.insert(self.jokers, j)
     self:add(j)
+    -- The most Jokers held at once this run, for Invisible Joker's unlock (`G.GAME.max_jokers`).
+    if #self.jokers > (tonumber(self.run_max_jokers) or 0) then self.run_max_jokers = #self.jokers end
 
     self:refresh_joker_capacity_from_negatives()
 
@@ -11670,7 +11990,10 @@ function Game:prepare_hand_for_new_blind()
     -- No sting here: the reference opens a blind with nothing but the card-deal ladder.
     -- The whoosh1+introPad1 pair that used to play was mis-mapped from `Game:splash_screen`
     -- (reference `game.lua:1435-1436`); see `reference/review/03-cue-map.md`.
-    self:set_state(self.STATES.SELECTING_HAND)
+    -- No check-point on arrival: it would describe a blind with no hand dealt yet, and the
+    -- autosave at the end of this function replaces it anyway. Building and encoding it was
+    -- a whole save's worth of work thrown away on every blind start (issue #94).
+    self:set_state(self.STATES.SELECTING_HAND, { skip_autosave = true })
     if self.deck and self.deck.shuffle then
         self.deck:shuffle("nr" .. tostring(tonumber(self.ante) or 1))
     end
@@ -11694,11 +12017,10 @@ function Game:prepare_hand_for_new_blind()
 
     self:emit_joker_event("on_round_begin", {})
 
-    -- `set_state` above check-pointed the run before the deal was queued, so the snapshot on
-    -- disk described a blind with no hand and no draw queue -- and nothing refills a hand on
-    -- resume, so continuing that save landed the player in SELECTING_HAND with an empty
-    -- playfield. Overwrite it now that the deal exists. (`load_run_snapshot` also repairs the
-    -- saves already written this way.)
+    -- The blind's check-point, taken now that the deal exists. A snapshot from the moment of
+    -- `set_state` above described a blind with no hand and no draw queue -- and nothing refills
+    -- a hand on resume, so continuing it landed the player in SELECTING_HAND with an empty
+    -- playfield. (`load_run_snapshot` also repairs the saves older builds wrote that way.)
     self:autosave_run()
 end
 
@@ -11764,6 +12086,7 @@ function Game:initialize_run_loop()
     self.consumables = {}
     self.tags = {}
     self.last_consumable_use_id = nil
+    self.run_max_jokers = 0
     G:apply_deck_config(G._pending_deck_id   or "b_red")
     G:apply_stake_config(G._pending_stake_id or "stake_white")
     G:apply_pending_challenge()
@@ -11771,6 +12094,10 @@ function Game:initialize_run_loop()
         self.deck:assign_reference_sort_ids()
         self.deck:shuffle("shuffle")
     end
+    -- What Erosion measures shrinkage against: the deck this run actually started with --
+    -- 40 on Abandoned Deck, whatever a challenge deals -- not a fixed 52, which handed
+    -- Abandoned Deck +48 Mult on an untouched deck (`G.GAME.starting_deck_size`, issue #80).
+    self.STARTING_DECK_SIZE = self:count_cards_in_full_deck()
     self:reset_ante_joker_shared_picks()
     self:init_shop_offer_queue()
     self:roll_boss_blind()
@@ -12537,8 +12864,9 @@ function Game:try_boss_reroll_press(x, y)
     if self._blind_slide then return false end
     local r = self._boss_reroll_btn_rect
     if not r or not self:_point_in_rect_simple(x, y, r) then return false end
+    -- Any time on blind select, as the reference's Reroll Boss button is: not only once the
+    -- Small and Big Blinds are behind the player (issue #80).
     if not (self:has_voucher("v_directors_cut") or self:has_voucher("v_retcon")) then return true end
-    if tonumber(self.selected_blind_index) ~= 3 then return true end
     if not self:can_afford_price(10) then return true end
     if self:has_voucher("v_directors_cut") and not self:has_voucher("v_retcon") then
         if (tonumber(self.boss_rerolls_used_this_ante) or 0) >= 1 then return true end
@@ -12574,6 +12902,19 @@ function Game:get_joker_edition_rates()
     end
 
     return rates
+end
+
+--- Add a Joker that comes into being from an effect (Riff-Raff, Judgement, Wraith, The Soul,
+--- Top-up Tag). The reference makes all of these with `create_card('Joker', ...)`, which polls
+--- an edition on `'edi'..key_append..ante` like a shop card does, so they can arrive Foil,
+--- Holographic, Polychrome or Negative (`functions/common_events.lua`, `create_card`).
+---@param def_id string
+---@param append string the reference's key_append for this source ("rif", "jud", ...)
+---@return boolean added
+function Game:add_created_joker(def_id, append)
+    local edition = self:roll_joker_offer_edition(append)
+    if edition == "base" then edition = nil end
+    return self:add_joker_by_def(def_id, edition and { edition = edition } or nil) and true or false
 end
 
 function Game:roll_joker_offer_edition(append)
@@ -14224,7 +14565,7 @@ function Game:end_booster_session()
     end
     self:_booster_destroy_choice_nodes()
     self.booster_session = nil
-    self.dragging = nil
+    self:drop_drag()
     self:reset_gamepad_nav()
     local return_state = self._booster_return_state or self.STATES.SHOP
     local return_rect = self._booster_return_focus_rect
@@ -14348,7 +14689,10 @@ function Game:pack_consumable_can_apply(c)
     end
     if c.spawn_joker and not self:joker_has_room_for_new("base") then return false end
     if c.wheel_of_fortune then
-        if not self.jokers or #self.jokers < 1 then return false end
+        -- Same rule as an owned Wheel: it needs a Joker with no edition to land on, not just
+        -- any Joker (`card.lua`, `can_use_consumeable`). Bought-and-used from the shop or picked
+        -- from a pack it was spending itself on nothing (issue #80).
+        if #self:editionless_jokers() < 1 then return false end
     end
 
     if self:booster_tarot_needs_hand(c) then
@@ -14487,6 +14831,35 @@ function Game:apply_joker_sticker_round_end()
     end
 end
 
+--- A Boss is behind the player: run the end-of-ante bookkeeping. Shared by a won Boss and
+--- one Mr. Bones survived -- the reference's rescue only cancels the game over, and
+--- `end_round` then raises the ante as for any Boss (issue #80).
+function Game:advance_ante_after_boss()
+    -- The ante rises the moment the Boss falls, not when the shop is left
+    -- (`state_events.lua:248`: the eternal/joker-slot modifiers, then `ease_ante(1)`,
+    -- all inside `end_round` before ROUND_EVAL). `ease_ante` is what rings the
+    -- highlight2/generic1 pair, so the cue belongs to the win, not to the shop exit.
+    -- The challenge modifiers compare against the ante that just ended, so they run
+    -- before the increment.
+    local mods = self.challenge_modifiers or {}
+    if tonumber(mods.set_eternal_ante) == (tonumber(self.ante) or 1) then
+        for _, joker in ipairs(self.jokers or {}) do
+            if joker then joker.eternal = true end
+        end
+    end
+    if tonumber(mods.set_joker_slots_ante) == (tonumber(self.ante) or 1) then
+        self.challenge_joker_slots_disabled = true
+    end
+    self.ante = (tonumber(self.ante) or 1) + 1
+    self:emit_joker_event("on_ante_change", { ante_change = 1, ante_end = true })
+    self:reset_ante_joker_shared_picks()
+    self:check_unlock("ante_up", { ante = self.ante })
+    self:check_voucher_unlocks({ ante = self.ante, hand_size = self:get_effective_hand_size_limit() })
+    -- The Ox's target is re-fixed only here, as a Boss blind falls
+    -- (`state_events.lua:132-138`).
+    self:freeze_most_played_hand()
+end
+
 function Game:enter_round_win_after_blind()
     -- `Blind:defeat` flips the Jokers back before the round even ends (`blind.lua:338`), so
     -- Amber Acorn's flip does not follow the player into the cash out and the shop.
@@ -14496,31 +14869,12 @@ function Game:enter_round_win_after_blind()
     self.discardsUnused = math.max(0, tonumber(self.discardsUnused) or 0)
         + math.max(0, tonumber(self.discards) or 0)
     if tonumber(self.current_blind_index) == 3 then
-        self.boss_runtime = self.boss_runtime or {}
-        self.boss_runtime.clear_card_debuffs_after_win = true
-        -- The ante rises the moment the Boss falls, not when the shop is left
-        -- (`state_events.lua:248`: the eternal/joker-slot modifiers, then `ease_ante(1)`,
-        -- all inside `end_round` before ROUND_EVAL). `ease_ante` is what rings the
-        -- highlight2/generic1 pair, so the cue belongs to the win, not to the shop exit.
-        -- The challenge modifiers compare against the ante that just ended, so they run
-        -- before the increment.
-        local mods = self.challenge_modifiers or {}
-        if tonumber(mods.set_eternal_ante) == (tonumber(self.ante) or 1) then
-            for _, joker in ipairs(self.jokers or {}) do
-                if joker then joker.eternal = true end
-            end
-        end
-        if tonumber(mods.set_joker_slots_ante) == (tonumber(self.ante) or 1) then
-            self.challenge_joker_slots_disabled = true
-        end
-        self.ante = (tonumber(self.ante) or 1) + 1
-        self:emit_joker_event("on_ante_change", { ante_change = 1, ante_end = true })
-        self:reset_ante_joker_shared_picks()
-        self:check_unlock("ante_up", { ante = self.ante })
-        self:check_voucher_unlocks({ ante = self.ante, hand_size = self:get_effective_hand_size_limit() })
-        -- The Ox's target is re-fixed only here, as a Boss blind falls
-        -- (`state_events.lua:132-138`).
-        self:freeze_most_played_hand()
+        -- The boss's debuffs lift once the held cards have had their end-of-round pass
+        -- (`_finish_round_win_eval`), not here: the reference evaluates them before
+        -- `Blind:defeat`, so a debuffed Gold Card pays nothing and a debuffed Blue Seal makes
+        -- nothing (issue #80).
+        self._lift_boss_debuffs_after_round_end = true
+        self:advance_ante_after_boss()
     end
 
     -- Round-win unlock conditions (`common_events.lua:1500-1520`). Matador wants a Boss
@@ -14590,6 +14944,11 @@ end
 ---@param hands_left number
 function Game:_finish_round_win_eval(ctx, hands_left)
     self:emit_hand_cards_event("on_round_end", ctx)
+    if self._lift_boss_debuffs_after_round_end then
+        self._lift_boss_debuffs_after_round_end = nil
+        self.boss_runtime = self.boss_runtime or {}
+        self.boss_runtime.clear_card_debuffs_after_win = true
+    end
 
     if tonumber(self.current_blind_index) == 3 then
         for _, tag in ipairs(self.tags or {}) do
@@ -14632,11 +14991,19 @@ function Game:_finish_round_win_eval(ctx, hands_left)
     local discard_bonus = tonumber(self.extra_discard_bonus) or 0
 
     local blind_pay = math.max(0, math.floor(tonumber(self.current_blind_reward) or 0))
+    local blind_label = I18N.text("round.reward.blind", nil, "Blind reward")
+    -- A blind Mr. Bones carried the player through pays nothing for itself; everything else on
+    -- the Cash Out still does (`state_events.lua:1138-1145`).
+    if self._round_saved_by_mr_bones then
+        self._round_saved_by_mr_bones = nil
+        blind_pay = 0
+        blind_label = I18N.text("round.reward.saved", nil, "Saved by Mr. Bones")
+    end
 
     -- Reveal order for the Cash Out panel. The blind row is its header; zero-value rows are
     -- dropped so the list only ever shows money that was actually paid.
     self._round_win_display_lines = {
-        { I18N.text("round.reward.blind", nil, "Blind reward"), blind_pay, "pending", slot = "blind" },
+        { blind_label, blind_pay, "pending", slot = "blind" },
     }
     local function add_display_line(row)
         if (math.floor(tonumber(row[2]) or 0)) <= 0 then return end
@@ -15553,7 +15920,7 @@ function Game:enter_you_win()
     self.active_tooltip_card = nil
     self.active_tooltip_joker = nil
     self.active_tooltip_consumable_index = nil
-    self.dragging = nil
+    self:drop_drag()
     self._you_win_button_rects = nil
     self:ensure_victory_progress_recorded()
     -- Reference `functions/state_events.lua:1-43` reserves this cue for
@@ -15966,6 +16333,20 @@ function Game:sell_owned_joker(index)
     return true
 end
 
+--- Whether the round's score has met the blind -- the test `evaluate_blind_progress` wins on.
+---@return boolean
+function Game:blind_target_reached()
+    local target = tonumber(self.current_blind_target) or 0
+    return target > 0 and (tonumber(self.round_score) or 0) >= target
+end
+
+--- Whether the hand just played ends the round, so nothing is drawn after it: the blind is
+--- beaten, or that was the last hand (`Game:update_hand_played`, reference `game.lua:3196`).
+---@return boolean
+function Game:round_ends_after_play()
+    return self:blind_target_reached() or (tonumber(self.hands) or 0) < 1
+end
+
 function Game:evaluate_blind_progress()
     if self.STATE ~= self.STATES.SELECTING_HAND then
         return
@@ -16009,15 +16390,15 @@ function Game:handle_failed_blind_reset()
             -- Ceremonial Dagger's cue and nothing else's.
             Sfx.play("tarot1")
         end
-        self._blind_resolution_pending = false
-        self:recycle_full_deck_after_blind_win()
-
-        local cap_dollars = self:get_interest_round_cap_dollars()
-        local interest_count_cap = cap_dollars * 5
-        local interest = math.floor(math.min(math.max(0, self.money), interest_count_cap) / 5)
-        interest = math.min(interest, cap_dollars)
-        self.money = (tonumber(self.money) or 0) + interest
-        self:enter_shop_after_blind()
+        -- From here a rescue is a round won, as in the reference: Mr. Bones only turns
+        -- `game_over` off (`state_events.lua:101-105`), and `end_round` then runs its normal
+        -- course -- held-card effects, the ante step after a Boss, the Cash Out with every row
+        -- but the blind's, the win on the Ante 8 Boss. The blind row reads "Saved by
+        -- Mr. Bones" for $0 (`evaluate_round`, `saved = true`). Skipping straight to the shop
+        -- with interest alone also left a beaten Boss to be fought again (issue #80).
+        self._round_saved_by_mr_bones = true
+        self._last_completed_blind_was_boss = (tonumber(self.current_blind_index) == 3)
+        self:enter_round_win_after_blind()
         return
     end
 
@@ -16029,7 +16410,7 @@ function Game:handle_failed_blind_reset()
     self.active_tooltip_card = nil
     self.active_tooltip_joker = nil
     self.active_tooltip_consumable_index = nil
-    self.dragging = nil
+    self:drop_drag()
     if type(self.consumables) == "table" then
         for i = #self.consumables, 1, -1 do
             self:remove_consumable_at(i)
@@ -16977,6 +17358,20 @@ function Game:touchmoved(id, x, y, dx, dy)
     end
 end
 
+--- Let go of whatever is being dragged without dropping it anywhere. A node only leaves its
+--- drag pose through `touchreleased`; clearing `self.dragging` alone left it flagged as held,
+--- and a held node is skipped by the motion springs and by row layout. So a Joker or
+--- consumable grabbed while something closed underneath it (a Celestial Pack finishing its
+--- level-up, a state change, an overlay opening) stayed frozen where the finger left it, out
+--- of its row, for the rest of the run (issue #80).
+function Game:drop_drag()
+    local node = self.dragging
+    self.dragging = nil
+    if node and node.states and node.states.drag and node.states.drag.is then
+        Moveable.touchreleased(node)
+    end
+end
+
 function Game:touchreleased(id, x, y)
     if self._collection_over_run and self.STATE == self.STATES.PAUSED
         and self._menu_sub_state == "collection_grid" then
@@ -16989,7 +17384,7 @@ function Game:touchreleased(id, x, y)
     end
     if self._settings_over_menu and self.STATE == self.STATES.MENU then
         self:finish_pause_slider_drag()
-        self.dragging = nil
+        self:drop_drag()
         return
     end
     if self._deck_view_open then
@@ -16999,7 +17394,7 @@ function Game:touchreleased(id, x, y)
     if self._run_info_open then return end
     if self.STATE == self.STATES.PAUSED then
         self:finish_pause_slider_drag()
-        self.dragging = nil
+        self:drop_drag()
         return
     end
     if self.STATE == self.STATES.GAME_OVER then
@@ -17007,12 +17402,12 @@ function Game:touchreleased(id, x, y)
         if not self:scene_transition_active() then
             GameOverUI.handle_touch(self, x, y)
         end
-        self.dragging = nil
+        self:drop_drag()
         return
     end
     if self.STATE == self.STATES.YOU_WIN then
         YouWinUI.handle_touch(self, x, y)
-        self.dragging = nil
+        self:drop_drag()
         return
     end
     local pack_hand_move = (self.STATE == self.STATES.OPEN_BOOSTER and self.booster_session and self.booster_session.hand_for_tarot)
@@ -17026,16 +17421,16 @@ function Game:touchreleased(id, x, y)
     local zone_drag_touch_state = (self.STATE == self.STATES.SHOP or self.STATE == self.STATES.OPEN_BOOSTER)
         and self.dragging and node_is_zone_draggable(self, self.dragging)
     if not selecting_hand and not joker_touch_state and not tapped_consumable and not shop_offer_touch_state and not zone_drag_touch_state then
-        self.dragging = nil
+        self:drop_drag()
         return
     end
     if selecting_hand and self.hand and self.hand.is_scoring_active and self.hand:is_scoring_active() then
-        self.dragging = nil
+        self:drop_drag()
         return
     end
     if joker_touch_state and self.dragging and not node_is_owned_joker(self, self.dragging) and not node_is_zone_draggable(self, self.dragging) then
         if not (pack_hand_move and node_is_hand_card(self, self.dragging)) then
-            self.dragging = nil
+            self:drop_drag()
             return
         end
     end
@@ -17160,6 +17555,15 @@ function Game:touchreleased(id, x, y)
         local sess = self.booster_session
         local was_selected = sess and tonumber(sess.active_choice_index) == idx
         self:clear_bottom_tooltips()
+        -- A tapped pack card is where the focus is now. In a pack that deals a hand, leaving
+        -- the layer on "hand" (where coming back up from the Joker or consumable row puts it)
+        -- told every tooltip check that the hand cursor owns the screen, so the tapped card
+        -- never showed its tooltip (issue #80). Set directly: the layer setter would also
+        -- re-pick a choice and play the focus cue, and the finger has already chosen.
+        if self:is_booster_hand_mode() then
+            self._gamepad_focus_layer = "booster"
+            self._joker_swap_pick_index = nil
+        end
         if not was_selected and sess then
             sess.active_choice_index = idx
             self.active_tooltip_joker = released
@@ -17200,7 +17604,7 @@ function Game:touchreleased(id, x, y)
             if not was_selected then
                 self.active_tooltip_consumable_index = idx
             end
-            self.dragging = nil
+            self:drop_drag()
             return
         end
     end
@@ -17211,7 +17615,7 @@ function Game:touchreleased(id, x, y)
     -- further up, where an active play sequence returns early.
     if not released and dist < TAP_THRESHOLD and self.STATE == self.STATES.SELECTING_HAND then
         if HandActionsUI.handle_touch(self, x, y) then
-            self.dragging = nil
+            self:drop_drag()
             return
         end
     end
@@ -17219,12 +17623,12 @@ function Game:touchreleased(id, x, y)
     if not released and dist < TAP_THRESHOLD then
         local node_at = self:get_node_at(x, y)
         if node_at and (node_is_shop_offer(self, node_at) or node_is_owned_joker(self, node_at)) then
-            self.dragging = nil
+            self:drop_drag()
             return
         end
         self:clear_bottom_tooltips()
     end
-    self.dragging = nil
+    self:drop_drag()
     if released and self.hand then
         for _, node in ipairs(self.hand.card_nodes) do
             if node == released then
@@ -17825,7 +18229,6 @@ function Game:try_gamepad_boss_reroll()
     if self.STATE ~= self.STATES.BLIND_SELECT then return false end
     if self._blind_slide then return false end
     if not (self:has_voucher("v_directors_cut") or self:has_voucher("v_retcon")) then return false end
-    if tonumber(self.selected_blind_index) ~= 3 then return false end
     if not self:can_afford_price(10) then return false end
     if self:has_voucher("v_directors_cut") and not self:has_voucher("v_retcon") then
         if (tonumber(self.boss_rerolls_used_this_ante) or 0) >= 1 then return false end
@@ -18244,10 +18647,15 @@ function Game:draw_node_gamepad_focus_outline(node)
     else
         love.graphics.setColor(0, 0, 0, 1)
     end
+    -- Follow the art: its whole pixels, a joker's idle bob, and the node's angle step
+    -- (`PixelGrid.turn`), so the outline moves with the art instead of flickering along its edge.
+    r.x, r.y = PixelGrid.snap(r.x), PixelGrid.snap(r.y)
+    if node.idle_bob then r.y = r.y + node:idle_bob() end
     love.graphics.push()
-    local rot = (node.VT and node.VT.r) or 0
     local cx = r.x + r.w / 2
     local cy = r.y + r.h / 2
+    local scale = (node.VT and node.VT.scale) or 1
+    local rot = PixelGrid.turn((node.VT and node.VT.r) or 0, node.VT.w * scale, node.VT.h * scale)
     love.graphics.translate(cx, cy)
     love.graphics.rotate(rot)
     love.graphics.translate(-cx, -cy)
@@ -19019,6 +19427,9 @@ local function load_atlas_image(self, atlas)
         ok, img = pcall(love.graphics.newImage, atlas.path, {})
         if not ok then err = img end
     end
+    -- A sheet that is only ever magnified as a soft image, never as pixel art, declares its
+    -- own filter (the menu backdrop).
+    if ok and atlas.filter then img:setFilter(atlas.filter, atlas.filter) end
     atlas.image = ok and img or nil
     atlas.load_error = (not ok) and tostring(err) or nil
     atlas._failed_at = (not ok) and love.timer and love.timer.getTime() or nil
@@ -19105,9 +19516,11 @@ function Game:draw_button_pip(button, x, y, size)
     local quad, cell_w, cell_h = self:atlas_cell_quad(atlas, index)
     if not quad then return false end
 
+    -- Always 1:1, centred on the `size` box the caller laid out (11-14 px). The sheet is baked at
+    -- pip size because nearest-filtered art scaled to 0.375 dropped five pixels in eight.
     size = tonumber(size) or 14
-    local scale = size / cell_w
-    love.graphics.draw(atlas.image, quad, x, y, 0, scale, scale)
+    local offset = math.floor((size - cell_w) / 2 + 0.5)
+    love.graphics.draw(atlas.image, quad, math.floor(x + offset + 0.5), math.floor(y + offset + 0.5))
     return true
 end
 
@@ -19183,9 +19596,13 @@ function Game:set_render_settings()
             -- falls back to this prebaked 63-frame sheet: 1024x1024, 4 MiB resident, loaded
             -- on entry to the home screen and freed on leaving it. Where the field does draw,
             -- `path` is nil so `ensure_animation_atlas_loaded` never touches the card.
+            --
+            -- It is stretched 3.125x on the top screen and 2.5x on the bottom. Through the
+            -- nearest filter that is a mosaic of uneven 2-, 3- and 4-pixel blocks. The
+            -- reference draws this backdrop as a smooth shader, so it is magnified linearly.
             {name = "menu", path = (not require("backdrop").is_supported())
                 and "resources/textures/1x/menu.png" or nil,
-                px=128, py=128, cols=8, rows=8, frames = 63},
+                px=128, py=128, cols=8, rows=8, frames = 63, filter = "linear"},
         }
         self.asset_atli = {
             -- Edition pattern sheets: structure only, colour comes from the vertex field.
@@ -19209,9 +19626,10 @@ function Game:set_render_settings()
             -- `centers` + `cards_2` the way Card:draw does would pull 4 MiB of atlas onto the
             -- title screen for one 72x95 sprite, so it is pre-composited into its own sheet.
             {name = "title_ace", path = "resources/textures/1x/title_ace.png",px=72,py=95},
-            -- A 640x34 3DS-only strip. Its 20 cells retain Balatro's binding-pip order,
-            -- but declaring the single row is essential: CTR reports padded texture sizes.
-            {name = 'gamepad_ui_3ds', path = "resources/textures/gamepad_ui_3ds_opt_1x.png",px=32,py=34,cols=20,rows=1},
+            -- A 240x13 3DS-only strip, drawn 1:1 (`dev/bake_button_pips.py`). Its 20 cells keep
+            -- Balatro's binding-pip order, but declaring the single row is essential: CTR
+            -- reports padded texture sizes.
+            {name = 'gamepad_ui_3ds', path = "resources/textures/gamepad_ui_3ds_12px.png",px=12,py=13,cols=20,rows=1},
             {name = 'tags', path = "resources/textures/1x/tags.png",px=34,py=34,cols=10},
             {name = 'stickers', path = "resources/textures/1x/stickers.png",px=72,py=95},
             {name = 'chips', path = "resources/textures/1x/chips.png",px=30,py=30},
@@ -19294,6 +19712,7 @@ function Game:set_render_settings()
             self.ANIMATION_ATLAS[name].cols = entry.cols
             self.ANIMATION_ATLAS[name].rows = entry.rows
             self.ANIMATION_ATLAS[name].frames = entry.frames
+            self.ANIMATION_ATLAS[name].filter = entry.filter
             -- Lazy, like the asset atlases. These used to load during Game() for every
             -- sheet but `menu`, which meant BlindChips.png was resident before the title
             -- screen drew: 864x1008 pads to 1024x1024 on hardware, so 4 MiB of a 64 MB

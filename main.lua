@@ -9,6 +9,13 @@ local nest_ok, nest = pcall(function()
     return require("nest").init({ console = "3ds" })
 end)
 
+-- Desktop screenshot harness (`dev/pixel_lab`). `dev/` is never staged into a console build, and
+-- the flag is never on a console's command line, so this is inert everywhere but a dev machine.
+if type(arg) == "table" and love.filesystem.getInfo("dev/pixel_lab/init.lua") then
+    local Lab = require("dev.pixel_lab")
+    if Lab.requested(arg) then Lab.install(arg) end
+end
+
 -- Startup is slow enough on hardware to look like a hang, so the bar goes up before
 -- anything else is required and is stepped through the rest of boot. Loading is
 -- deliberately free of dependencies; see the header there.
@@ -189,6 +196,15 @@ local function eased_background_color(game)
         wash[i] = wash[i] + (target[i] - wash[i]) * k
     end
     return wash
+end
+
+--- Saves are deferred a little after each check-point (`Game:flush_pending_saves`); closing the
+--- software in that window should still keep them.
+function love.quit()
+    if G and G.flush_pending_saves then
+        pcall(G.flush_pending_saves, G)
+    end
+    return false
 end
 
 function love.update(dt)
@@ -377,8 +393,7 @@ function love.keypressed(key)
         elseif key == "8" and G.round_score then
             G.round_score = G.round_score + 100000000
         elseif key == "9" then
-            G._milestone_test_n = (G._milestone_test_n or 0) + 1
-            Milestones.push(G, "discovery", I18N.text("toast.discovery", nil, "New discovery"), "TEST " .. G._milestone_test_n)
+            G:roll_boss_blind()
         end
     end
 

@@ -1,6 +1,7 @@
 ---@class Consumable : Moveable
 Consumable = Moveable:extend()
 
+local PixelGrid = require("pixel_grid")
 local TooltipDraw = require("tooltip_draw")
 -- Tarots.png starts its negative variants at cell 56. Cells 24-27 are card backs,
 -- so the offset is larger than the number of base consumables.
@@ -281,8 +282,10 @@ end
 function Consumable:draw()
     if not self.states.visible then return end
 
-    local draw_x = self.VT.x + self.collision_offset.x
-    local draw_y = self.VT.y + self.collision_offset.y
+    -- Whole pixels, and whole-pixel angle steps below, so a leaning or wobbling card holds its
+    -- art still between steps instead of sliding shear seams through it (`PixelGrid.turn`).
+    local draw_x = PixelGrid.snap(self.VT.x + self.collision_offset.x)
+    local draw_y = PixelGrid.snap(self.VT.y + self.collision_offset.y)
     local draw_w = (self.VT and self.VT.w) or (self.T and self.T.w) or 72
     local draw_h = (self.VT and self.VT.h) or (self.T and self.T.h) or 95
 
@@ -297,7 +300,7 @@ function Consumable:draw()
     -- flinching first. This transform is already centre-anchored, so the pop needs no
     -- re-centring the way `Card:draw` does.
     local scale = self.VT.scale * (self.juice_scale or 1)
-    local rot = self.VT.r + (self.juice_r or 0)
+    local rot = PixelGrid.turn(self.VT.r + (self.juice_r or 0), self.VT.w * scale, self.VT.h * scale)
 
     -- The plain path draws exactly one quad, so the pivot transform goes into that draw's own
     -- arguments instead of onto the stack: translate/rotate/scale/translate about (cx, cy) and
@@ -316,11 +319,12 @@ function Consumable:draw()
             local t = Fx and Fx.time and Fx.time() or 0
             love.graphics.setBlendMode("add")
             love.graphics.setColor(0.45, 0.2, 0.8, 0.22)
-            love.graphics.draw(self.atlas.image, self.quad, cx + math.sin(t * 1.4) * 1.2,
-                cy + math.cos(t * 1.1) * 1.2, rot, scale * 1.025, scale * 1.025,
+            love.graphics.draw(self.atlas.image, self.quad, cx + PixelGrid.snap(math.sin(t * 1.4) * 1.2),
+                cy + PixelGrid.snap(math.cos(t * 1.1) * 1.2), rot, scale * 1.025, scale * 1.025,
                 cx - draw_x, cy - draw_y)
             love.graphics.setBlendMode("alpha")
         end
+        self:draw_soul_gem(cx, cy, rot, scale, dissolve)
         return self:draw_focus_outline()
     end
 
@@ -349,7 +353,47 @@ function Consumable:draw()
 
     love.graphics.pop()
 
+    self:draw_soul_gem(cx, cy, rot, scale, dissolve)
     return self:draw_focus_outline()
+end
+
+--- Cell of the floating gem in the `centers` atlas (`Enhancers.png`, 10 columns).
+local SOUL_GEM_CENTERS_INDEX = 7
+
+--- The Soul's gem. It is not part of the card's own art: the reference draws a shared sprite
+--- from the centres atlas over it, bobbing and rocking (`G.shared_soul`, drawn in
+--- `Card:draw` with `scale_mod = 0.05 + 0.05*sin(1.8t)` and `rotate_mod = 0.1*sin(1.219t)`).
+--- Without it the card is an empty swirl (issue #80). `centers` is resident for the whole run,
+--- so this costs one quad draw.
+function Consumable:draw_soul_gem(cx, cy, rot, scale, dissolve)
+    if not (self.def and self.def.id == "spectral_soul") then return end
+    local atlas = G and G.ASSET_ATLAS and G.ASSET_ATLAS["centers"]
+    if (not atlas or not atlas.image) and G and G.ensure_asset_atlas_loaded then
+        G:ensure_asset_atlas_loaded("centers")
+        atlas = G.ASSET_ATLAS and G.ASSET_ATLAS["centers"]
+    end
+    if not (atlas and atlas.image and G.atlas_cell_quad) then return end
+    local quad, cw, ch = G:atlas_cell_quad(atlas, SOUL_GEM_CENTERS_INDEX)
+    if not quad then return end
+    -- `scale_mod` / `rotate_mod` as `card.lua:4504-4505` has them: a slow bob plus a once-a-
+    -- second heartbeat that decays within the second.
+    local t = (Fx and Fx.time and Fx.time()) or 0
+    local frac = t - math.floor(t)
+    local scale_mod = 0.05 + 0.05 * math.sin(1.8 * t)
+        + 0.07 * math.sin(frac * math.pi * 14) * (1 - frac) ^ 3
+    local rotate_mod = 0.1 * math.sin(1.219 * t)
+        + 0.07 * math.sin(t * math.pi * 5) * (1 - frac) ^ 2
+    local s = scale * (1 + scale_mod)
+    local r = rot + rotate_mod
+    local alpha = dissolve and (1 - dissolve) or 1
+    -- The shadow pass the reference draws first, dropped by `0.1 + 0.03*sin(1.8t)` card units
+    -- (about 3 px at 1x).
+    local drop = (0.1 + 0.03 * math.sin(1.8 * t)) * 30 * scale
+    love.graphics.setColor(0, 0, 0, 0.3 * alpha)
+    love.graphics.draw(atlas.image, quad, cx, cy + drop, r, s, s, cw * 0.5, ch * 0.5)
+    love.graphics.setColor(1, 1, 1, alpha)
+    love.graphics.draw(atlas.image, quad, cx, cy, r, s, s, cw * 0.5, ch * 0.5)
+    love.graphics.setColor(1, 1, 1, 1)
 end
 
 --- The gamepad focus ring, drawn outside the sprite transform. Its own function only so the
@@ -510,7 +554,7 @@ function Consumable:draw_tooltip(draw_x, draw_y)
     if G and G.is_discovered and def.id and not G:is_discovered(def.id) then
         title = I18N.t("term.not_discovered")
     end
-    local font = G.FONTS.PIXEL.SMALL or love.graphics.getFont()
+    local font = G.FONTS.PIXEL.TOOLTIP or love.graphics.getFont()
 
     local resolved = {}
     for _, line in ipairs(lines) do
