@@ -408,7 +408,7 @@ PY
         # writes the argument as a raw integer, so any value lands as a
         # denormal and reads back as frame 0. That is the pose we want anyway —
         # the scene holds the ace facing the camera from frame 0 to 70.
-        build_smdh "$SMDH" nosavebackups,visible,extendedbanner
+        build_smdh "$SMDH" nosavebackups,visible,extendedbanner,recordusage
     else
         warn "$BANNER_CGFX missing; falling back to the flat banner image"
         "$BANNERTOOL" makebanner -i "$BANNER_IMAGE" -a "$banner_audio" \
