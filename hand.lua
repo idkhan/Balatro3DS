@@ -803,12 +803,16 @@ function Hand:discard_selected()
     -- `ease_discard` rings a chip as the counter moves (`common_events.lua:137`).
     Sfx.play("chips2")
     if self.game and self.game.check_unlock then
+        self:calculate_play()
         local discarded = {}
         for _, node in ipairs(self.selected or {}) do
             if node and node.card_data then discarded[#discarded + 1] = node.card_data end
         end
         -- `state_events.lua:431` fires this with the cards that were let go.
-        self.game:check_unlock("discard_custom", { cards = discarded })
+        self.game:check_unlock("discard_custom", {
+            cards = discarded,
+            hand_type = G.handlist[G.selectedHand],
+        })
     end
     self:_discard_selected_impl("discard")
 end
