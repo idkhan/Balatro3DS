@@ -3,6 +3,7 @@ return {
     ["hand.flush_house"] = "Full Colore",
     ["hand.five_of_a_kind"] = "Cinquina",
     ["hand.straight_flush"] = "Scala Colore",
+    ["hand.royal_flush"] = "Scala Reale",
     ["hand.four_of_a_kind"] = "Poker",
     ["hand.full_house"] = "Full",
     ["hand.flush"] = "Colore",

@@ -3,6 +3,7 @@ return {
     ["hand.flush_house"] = "フラッシュハウス",
     ["hand.five_of_a_kind"] = "ファイブカード",
     ["hand.straight_flush"] = "ストレートフラッシュ",
+    ["hand.royal_flush"] = "ロイヤルフラッシュ",
     ["hand.four_of_a_kind"] = "フォーカード",
     ["hand.full_house"] = "フルハウス",
     ["hand.flush"] = "フラッシュ",
