@@ -15559,6 +15559,15 @@ function Game:readout_chips_mult()
     return tonumber(self.selectedHandChips) or 0, tonumber(self.selectedHandMult) or 0
 end
 
+--- Display name of the selected hand, normalizing Royal Flush in Straight Flush's scoring slot.
+---@return string|nil
+function Game:readout_hand_name()
+    local name = self.handlist and self.handlist[self.selectedHand]
+    local flags = self.hand and self.hand._last_play_hand_flags
+    if name == "Straight Flush" and flags and flags.royal_flush then return "Royal Flush" end
+    return name
+end
+
 --- Level the top readout should show, or nil for a blank level slot.
 ---@return integer|string|nil
 function Game:readout_hand_level()

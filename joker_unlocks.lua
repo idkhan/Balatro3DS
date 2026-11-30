@@ -280,8 +280,8 @@ EVALUATORS.discard_custom = function(game, cond, data)
         return tally >= 5
     end
     if cond.rule == "royal_straight_flush" then
-        -- A Straight Flush whose lowest card is a 10, i.e. a Royal Flush, discarded whole.
-        -- Four Fingers can make a four-card royal, but every discarded rank must be 10 or higher.
+        -- A Royal Flush is a Straight Flush with no participating rank below 10.
+        -- Brainstorm also requires every discarded card to meet that rank threshold.
         for _, c in ipairs(cards) do
             if (tonumber(c.rank) or 0) < 10 then 
                 return false 

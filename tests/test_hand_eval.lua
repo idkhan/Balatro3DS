@@ -120,6 +120,27 @@ suite.test("the broadway straight 10-J-Q-K-A counts as a straight", function()
     check("ace high", { { 10, H }, { 11, C }, { 12, D }, { 13, S }, { 14, H } }, "Straight")
 end)
 
+suite.test("a royal flush has its own display name and Straight Flush scoring", function()
+    for _, suit in ipairs({ H, C, D, S }) do
+        local name, hand = classify({ { 14, suit }, { 10, suit }, { 12, suit }, { 11, suit }, { 13, suit } })
+        game.hand = hand
+        T.assert_eq(name, "Straight Flush", "the scoring category stays the same")
+        T.assert_eq(game:readout_hand_name(), "Royal Flush")
+        T.assert_eq(G.selectedHandChips, 100)
+        T.assert_eq(G.selectedHandMult, 8)
+        for _, nd in ipairs(hand.selected) do
+            T.assert_true(nd.counts_for_play_score, "every royal card scores")
+        end
+    end
+
+    local _, hand = classify({ { 9, H }, { 10, H }, { 11, H }, { 12, H }, { 13, H } })
+    game.hand = hand
+    T.assert_eq(game:readout_hand_name(), "Straight Flush", "a king-high flush is not royal")
+    hand.selected = {}
+    hand:calculate_play()
+    T.assert_nil(game:readout_hand_name(), "clearing the selection clears the name")
+end)
+
 suite.test("cards out of order still form a straight", function()
     -- Selection order follows the hand, not rank, so classification must sort first.
     check("shuffled", { { 6, H }, { 3, C }, { 5, D }, { 2, S }, { 4, H } }, "Straight")

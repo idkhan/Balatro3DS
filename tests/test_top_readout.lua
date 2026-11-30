@@ -240,6 +240,33 @@ suite.test("the hand name pops when the detected hand changes", function()
     T.assert_eq(top.hand_juice, nil, "an unchanged hand settles and stays settled")
 end)
 
+suite.test("the HUD displays and pops the Royal Flush name within the Straight Flush category", function()
+    local g = bootstrap.new_game(6061)
+    g.STATE = g.STATES.SELECTING_HAND
+    g.hand = Hand(g)
+    for rank = 9, 13 do
+        local node = { card_data = { rank = rank, suit = "Hearts" }, face_up = true }
+        g.hand.card_nodes[#g.hand.card_nodes + 1] = node
+        g.hand.selected[#g.hand.selected + 1] = node
+    end
+    g.hand:calculate_play()
+    local top = TopUI()
+    top:update_counters(0.016)
+
+    g.hand.card_nodes[1].card_data.rank = 14
+    g.hand:calculate_play()
+    top:update_counters(0.016)
+    T.assert_eq(g.handlist[g.selectedHand], "Straight Flush")
+    T.assert_true(contains(capture_top(g, top), "Royal Flush"))
+    T.assert_not_nil(top.hand_juice, "the displayed name changes even though the category does not")
+
+    g.hand.card_nodes[1].face_up = false
+    g.hand:calculate_play()
+    local printed = capture_top(g, top)
+    T.assert_true(contains(printed, "???"), "a face-down royal stays hidden")
+    T.assert_false(contains(printed, "Royal Flush"))
+end)
+
 --- Clearing the selection blanks the readout; that is not a hand arriving, so it must not pop.
 suite.test("clearing the hand selection does not pop the name", function()
     local g = bootstrap.new_game(6060)

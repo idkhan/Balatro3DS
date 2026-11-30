@@ -13,10 +13,20 @@ local suite = T.suite()
 local function fresh(seed)
     local g = bootstrap.new_game(seed)
     g.joker_unlocks = {}
+    g.SETTINGS.JOKER_UNLOCKS = g.joker_unlocks
     g.career_stats = g:build_career_stats()
     g.seeded = false
     g.challenge_id = nil
     return g
+end
+
+local function select_hand(g, cards)
+    g.hand = Hand(g)
+    g.deck = Deck(g)
+    g.deck.cards = {}
+    for _, card in ipairs(cards) do g.hand:add_card(card) end
+    for _, node in ipairs(g.hand.card_nodes) do g.hand:toggle_selection(node) end
+    return g.hand
 end
 
 --- Every Joker the catalog locks must be reachable somehow: either it carries a condition,
@@ -158,6 +168,81 @@ suite.test("hand and discard contents unlock their Jokers", function()
     for _ = 1, 5 do jacks[#jacks + 1] = { rank = 11, suit = "Spades" } end
     g:check_unlock("discard_custom", { cards = jacks })
     T.assert_true(g:is_joker_unlocked("j_hit_the_road"), "five Jacks discarded")
+end)
+
+suite.test("discarding a royal flush naturally unlocks Brainstorm", function()
+    for _, suit in ipairs({ "Spades", "Hearts", "Clubs", "Diamonds" }) do
+        local g = fresh(6114)
+        local cards = {}
+        for rank = 10, 14 do cards[#cards + 1] = { rank = rank, suit = suit } end
+        local hand = select_hand(g, cards)
+        T.assert_false(g:is_joker_unlocked("j_brainstorm"), "selecting the hand earns nothing")
+        local discards = g.discards
+        hand:discard_selected()
+        T.assert_eq(g.discards, discards - 1, "the normal discard action was used")
+        T.assert_true(g:is_joker_unlocked("j_brainstorm"), suit)
+        T.assert_true(g:joker_allowed_in_random_pool("j_brainstorm"))
+        T.assert_true(g:is_discovered("j_brainstorm"))
+        T.assert_true(g.SETTINGS.JOKER_UNLOCKS.j_brainstorm, "the profile records the unlock")
+    end
+end)
+
+suite.test("Brainstorm rejects ordinary straight flushes and incomplete or mixed royals", function()
+    for _, specs in ipairs({
+        { { 9, "Hearts" }, { 10, "Hearts" }, { 11, "Hearts" }, { 12, "Hearts" }, { 13, "Hearts" } },
+        { { 14, "Hearts" }, { 2, "Hearts" }, { 3, "Hearts" }, { 4, "Hearts" }, { 5, "Hearts" } },
+        { { 10, "Hearts" }, { 11, "Hearts" }, { 12, "Hearts" }, { 13, "Hearts" }, { 14, "Clubs" } },
+        { { 10, "Hearts" }, { 11, "Hearts" }, { 12, "Hearts" }, { 13, "Hearts" } },
+        { { 10, "Hearts" }, { 11, "Hearts" }, { 12, "Hearts" }, { 13, "Hearts" }, { 13, "Hearts" } },
+    }) do
+        local g = fresh(6115)
+        local cards = {}
+        for _, spec in ipairs(specs) do cards[#cards + 1] = { rank = spec[1], suit = spec[2] } end
+        select_hand(g, cards):discard_selected()
+        T.assert_false(g:is_joker_unlocked("j_brainstorm"))
+    end
+end)
+
+suite.test("Four Fingers royal discards follow Brainstorm's reference unlock rules", function()
+    for _, case in ipairs({
+        { name = "A-K-Q-J", unlocked = true, cards = {
+            { 14, "Spades" }, { 13, "Spades" }, { 12, "Spades" }, { 11, "Spades" },
+        } },
+        { name = "K-Q-J-10", unlocked = true, cards = {
+            { 13, "Spades" }, { 12, "Spades" }, { 11, "Spades" }, { 10, "Spades" },
+        } },
+        { name = "A-K-Q-J plus a low off-suit card", unlocked = false, cards = {
+            { 14, "Spades" }, { 13, "Spades" }, { 12, "Spades" }, { 11, "Spades" }, { 2, "Hearts" },
+        } },
+        { name = "A-K-Q-J plus an off-suit ten", unlocked = true, cards = {
+            { 14, "Spades" }, { 13, "Spades" }, { 12, "Spades" }, { 11, "Spades" }, { 10, "Hearts" },
+        } },
+    }) do
+        local g = fresh(6117)
+        g:add_joker_by_def("j_four_fingers")
+        local cards = {}
+        for _, spec in ipairs(case.cards) do cards[#cards + 1] = { rank = spec[1], suit = spec[2] } end
+        local hand = select_hand(g, cards)
+        T.assert_eq(g:readout_hand_name(), "Royal Flush", case.name)
+        T.assert_false(g:is_joker_unlocked("j_brainstorm"), "selecting earns nothing: " .. case.name)
+        local discards = g.discards
+        hand:discard_selected()
+        T.assert_eq(g.discards, discards - 1, case.name)
+        T.assert_eq(g:is_joker_unlocked("j_brainstorm"), case.unlocked, case.name)
+        T.assert_eq(g.SETTINGS.JOKER_UNLOCKS.j_brainstorm == true, case.unlocked, case.name)
+    end
+end)
+
+suite.test("discarding a royal flush honours seeded and challenge unlock restrictions", function()
+    for _, mode in ipairs({ "seeded", "challenge" }) do
+        local g = fresh(6116)
+        g.seeded = mode == "seeded"
+        g.challenge_id = mode == "challenge" and "c_some_challenge" or nil
+        local cards = {}
+        for rank = 10, 14 do cards[#cards + 1] = { rank = rank, suit = "Spades" } end
+        select_hand(g, cards):discard_selected()
+        T.assert_false(g:is_joker_unlocked("j_brainstorm"), mode)
+    end
 end)
 
 suite.test("ante, money and chip-score thresholds each unlock their own Joker", function()
