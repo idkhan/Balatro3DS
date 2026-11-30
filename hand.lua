@@ -3203,6 +3203,20 @@ function Hand:calculate_play()
         end
     end
 
+    -- Royal Flush shares Straight Flush's scoring slot; only its display name differs.
+    local royal_flush = hi == 4
+    if royal_flush then
+        for _, node in ipairs(ordered) do
+            local data = node.card_data or {}
+            if node.counts_for_play_score and data.enhancement ~= "stone"
+                and (tonumber(data.rank) or 0) < 10 then
+                royal_flush = false
+                break
+            end
+        end
+    end
+    self._last_play_hand_flags.royal_flush = royal_flush
+
     -- Mark debuffs for scoring preview only; notify once on play (see play_selected).
     self._pending_boss_debuff_notify = false
     if G and G.boss_is_card_debuffed_for_scoring then
