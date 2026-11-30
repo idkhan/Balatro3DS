@@ -803,12 +803,16 @@ function Hand:discard_selected()
     -- `ease_discard` rings a chip as the counter moves (`common_events.lua:137`).
     Sfx.play("chips2")
     if self.game and self.game.check_unlock then
+        self:calculate_play()
         local discarded = {}
         for _, node in ipairs(self.selected or {}) do
             if node and node.card_data then discarded[#discarded + 1] = node.card_data end
         end
         -- `state_events.lua:431` fires this with the cards that were let go.
-        self.game:check_unlock("discard_custom", { cards = discarded })
+        self.game:check_unlock("discard_custom", {
+            cards = discarded,
+            hand_type = G.handlist[G.selectedHand],
+        })
     end
     self:_discard_selected_impl("discard")
 end
@@ -3202,6 +3206,20 @@ function Hand:calculate_play()
             node.counts_for_play_score = true
         end
     end
+
+    -- Royal Flush shares Straight Flush's scoring slot; only its display name differs.
+    local royal_flush = hi == 4
+    if royal_flush then
+        for _, node in ipairs(ordered) do
+            local data = node.card_data or {}
+            if node.counts_for_play_score and data.enhancement ~= "stone"
+                and (tonumber(data.rank) or 0) < 10 then
+                royal_flush = false
+                break
+            end
+        end
+    end
+    self._last_play_hand_flags.royal_flush = royal_flush
 
     -- Mark debuffs for scoring preview only; notify once on play (see play_selected).
     self._pending_boss_debuff_notify = false

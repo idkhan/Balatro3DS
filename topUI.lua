@@ -543,7 +543,7 @@ function TopUI:draw(screen)
     elseif hide_hand_preview then
         handHidden = false
     elseif G.selectedHand and G.selectedHand ~= -1 then
-        handSelected = G.handlist[G.selectedHand]
+        handSelected = G:readout_hand_name()
     end
     if handHidden then
         handSelected = "???"
@@ -1199,7 +1199,7 @@ function TopUI:update_counters(dt)
             -- Stays put while hidden: a pop as the selection changes type would give it away.
             hand_name = "???"
         elseif G.selectedHand and G.selectedHand ~= -1 and G.handlist then
-            hand_name = G.handlist[G.selectedHand] or false
+            hand_name = G:readout_hand_name() or false
         end
     end
     if self.hand_seen ~= nil and hand_name ~= self.hand_seen and hand_name ~= false then

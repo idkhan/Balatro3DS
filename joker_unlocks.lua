@@ -280,17 +280,15 @@ EVALUATORS.discard_custom = function(game, cond, data)
         return tally >= 5
     end
     if cond.rule == "royal_straight_flush" then
-        -- A Straight Flush whose lowest card is a 10, i.e. a Royal Flush, discarded whole.
-        if #cards < 5 then return false end
-        local lowest = 15
+        -- A Royal Flush is a Straight Flush with no participating rank below 10.
+        -- Brainstorm also requires every discarded card to meet that rank threshold.
         for _, c in ipairs(cards) do
-            local r = tonumber(c.rank) or 0
-            if r < lowest then lowest = r end
+            if (tonumber(c.rank) or 0) < 10 then 
+                return false 
+            end
         end
-        if lowest ~= 10 then return false end
-        if not (game.hand and game.hand.evaluate_cards) then return false end
-        local eval = game.hand:evaluate_cards(cards)
-        return eval == "Straight Flush" or eval == "Royal Flush"
+        -- The discard action supplies the result of the same evaluator used for play.
+        return data.hand_type == "Straight Flush"
     end
     return false
 end

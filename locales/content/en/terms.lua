@@ -3,6 +3,7 @@ return {
     ["hand.flush_house"] = "Flush House",
     ["hand.five_of_a_kind"] = "Five of a Kind",
     ["hand.straight_flush"] = "Straight Flush",
+    ["hand.royal_flush"] = "Royal Flush",
     ["hand.four_of_a_kind"] = "Four of a Kind",
     ["hand.full_house"] = "Full House",
     ["hand.flush"] = "Flush",
