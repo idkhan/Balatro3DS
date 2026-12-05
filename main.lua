@@ -24,6 +24,7 @@ Loading.step(0)
 
 -- Read before the game is built, applied in love.load once graphics exists.
 local PerfFlags = require "perf_flags"
+local StickDpad = require "stick_dpad"
 
 -- Display-text lookup, global so every screen reaches it the same way (`localization.lua`).
 I18N = require "localization"
@@ -226,6 +227,12 @@ function love.update(dt)
     -- shake and audio explicitly use real time at their update sites.
     G.real_dt = dt
     G.TIMERS.REAL = G.TIMERS.REAL + dt
+    -- The Circle Pad drives the same D-pad presses (issue #103), sent before the frame's
+    -- update so the held-direction polls inside it already see the stick.
+    if love.joystick and love.joystick.getJoysticks then
+        local joysticks = love.joystick.getJoysticks()
+        StickDpad.update(joysticks and joysticks[1], love.gamepadpressed, love.gamepadreleased)
+    end
     local logic_dt = dt * G:speed_factor(dt)
     G.TIMERS.TOTAL = G.TIMERS.TOTAL + logic_dt
     G:update(logic_dt, dt)

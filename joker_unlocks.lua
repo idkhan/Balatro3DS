@@ -280,17 +280,17 @@ EVALUATORS.discard_custom = function(game, cond, data)
         return tally >= 5
     end
     if cond.rule == "royal_straight_flush" then
-        -- A Straight Flush whose lowest card is a 10, i.e. a Royal Flush, discarded whole.
-        if #cards < 5 then return false end
-        local lowest = 15
+        -- A discarded Straight Flush whose cards all rank 10 or higher, i.e. a Royal Flush
+        -- (`common_events.lua:1570-1581`). The hand comes from the selection's own
+        -- classification, which already applies Four Fingers, Shortcut, Smeared and Wilds.
+        if data == nil or data.hand_name ~= "Straight Flush" then return false end
+        local lowest = 10
         for _, c in ipairs(cards) do
-            local r = tonumber(c.rank) or 0
+            -- A Stone's `get_id` is negative: it can never be part of a royal.
+            local r = c.enhancement ~= "stone" and tonumber(c.rank) or -1
             if r < lowest then lowest = r end
         end
-        if lowest ~= 10 then return false end
-        if not (game.hand and game.hand.evaluate_cards) then return false end
-        local eval = game.hand:evaluate_cards(cards)
-        return eval == "Straight Flush" or eval == "Royal Flush"
+        return lowest == 10
     end
     return false
 end

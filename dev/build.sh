@@ -292,7 +292,11 @@ build_smdh() {
 }
 
 info "building metadata"
-build_smdh "$SMDH" nosavebackups,visible
+# `-f` replaces bannertool's defaults (visible,allow3d,recordusage) rather than adding to
+# them, so the list has to carry those too. Without `recordusage` the system's Activity Log
+# never records play time for the title (issue #104).
+SMDH_FLAGS="visible,allow3d,recordusage,nosavebackups"
+build_smdh "$SMDH" "$SMDH_FLAGS"
 
 # --- targets ---------------------------------------------------------------
 
@@ -408,7 +412,7 @@ PY
         # writes the argument as a raw integer, so any value lands as a
         # denormal and reads back as frame 0. That is the pose we want anyway —
         # the scene holds the ace facing the camera from frame 0 to 70.
-        build_smdh "$SMDH" nosavebackups,visible,extendedbanner
+        build_smdh "$SMDH" "$SMDH_FLAGS,extendedbanner"
     else
         warn "$BANNER_CGFX missing; falling back to the flat banner image"
         "$BANNERTOOL" makebanner -i "$BANNER_IMAGE" -a "$banner_audio" \

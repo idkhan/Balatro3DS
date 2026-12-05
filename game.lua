@@ -28,6 +28,8 @@ local NumberFormat = require("number_format")
 local Tilt = require("tilt")
 local ScreenWipe = require("screen_wipe")
 local JokerDisplay = require("joker_display")
+local ImageLoad = require("image_load")
+local StickDpad = require("stick_dpad")
 local VoucherUnlocks = require("voucher_unlocks")
 local TutorialUI = require("tutorial_ui")
 local TicketStrip = require("ticket_strip")
@@ -4824,8 +4826,8 @@ function Game:_pause_slider_held_dir()
     local joysticks = love.joystick and love.joystick.getJoysticks and love.joystick.getJoysticks()
     local joy = joysticks and joysticks[1]
     if joy and joy.isGamepad and joy:isGamepad() then
-        if joy:isGamepadDown("dpleft") then return -1 end
-        if joy:isGamepadDown("dpright") then return 1 end
+        if joy:isGamepadDown("dpleft") or StickDpad.is_down("dpleft") then return -1 end
+        if joy:isGamepadDown("dpright") or StickDpad.is_down("dpright") then return 1 end
     end
     if love.keyboard and love.keyboard.isDown then
         if love.keyboard.isDown("left") then return -1 end
@@ -9480,6 +9482,13 @@ function Game:clear_run_assets_for_main_menu()
     if Consumable and Consumable.release_all_sprites then
         Consumable.release_all_sprites()
     end
+
+    -- Finalise everything the run dropped -- nodes, quads, any image not released by hand --
+    -- before the menu asks for its 4 MiB backdrop. The collector paces itself by Lua heap
+    -- alone and cannot see texture memory, so without this the menu's load could fail on an
+    -- Old 3DS while a run's worth of unreachable textures still waited (issue #100). This
+    -- runs under the screen wipe, where one ~24 ms pause is not seen.
+    collectgarbage("collect")
 end
 
 function Game:enter_main_menu()
@@ -19087,8 +19096,8 @@ function Game:_dpad_horizontal_dir()
     local joysticks = love.joystick.getJoysticks()
     local joy = joysticks and joysticks[1]
     if joy and joy.isGamepad and joy:isGamepad() then
-        if joy:isGamepadDown("dpleft") then return -1 end
-        if joy:isGamepadDown("dpright") then return 1 end
+        if joy:isGamepadDown("dpleft") or StickDpad.is_down("dpleft") then return -1 end
+        if joy:isGamepadDown("dpright") or StickDpad.is_down("dpright") then return 1 end
     end
     if love.keyboard.isDown then
         if love.keyboard.isDown("left") or love.keyboard.isDown("l") then return -1 end
@@ -19368,6 +19377,13 @@ function Game:move_selected_hand_cards_to_front()
     self.nodes = ordered
 end
 
+--- Seconds a sheet that failed to load waits before it is tried again.
+---
+--- These are called from the draw path, so a sheet that cannot load (in practice: texture
+--- memory is full) used to be re-read from SD and re-decoded on every frame that wanted it --
+--- 2 to 4 MiB a frame, which is the frame rate falling through the floor on an Old 3DS.
+local ATLAS_RETRY_SECONDS = 1
+
 function Game:ensure_joker_sprite_loaded(key)
     if not key then return nil end
     if type(self.JOKER_SPRITES) ~= "table" then self.JOKER_SPRITES = {} end
@@ -19385,15 +19401,16 @@ function Game:ensure_joker_sprite_loaded(key)
         self.JOKER_SPRITES[key] = entry
     end
     if not entry.path then return entry end
-
-    local ok, img = pcall(love.graphics.newImage, entry.path, { dpiscale = self.SETTINGS.GRAPHICS.texture_scaling, mipmaps = false })
-    local err = ok and nil or img
-    if not ok then
-        ok, img = pcall(love.graphics.newImage, entry.path, {})
-        if not ok then err = img end
+    -- Drawn every frame: a sprite that cannot load waits before it is read from SD again.
+    if entry.load_error and entry._failed_at and love.timer
+        and love.timer.getTime() - entry._failed_at < ATLAS_RETRY_SECONDS then
+        return entry
     end
-    entry.image = ok and img or nil
-    entry.load_error = (not ok) and tostring(err) or nil
+
+    local img, err = ImageLoad.new_image(entry.path, { dpiscale = self.SETTINGS.GRAPHICS.texture_scaling, mipmaps = false })
+    entry.image = img
+    entry.load_error = img == nil and tostring(err) or nil
+    entry._failed_at = img == nil and love.timer and love.timer.getTime() or nil
     return entry
 end
 
@@ -19414,25 +19431,18 @@ end
 --- These are called from the draw path, so a sheet that cannot load (in practice: texture
 --- memory is full) used to be re-read from SD and re-decoded on every frame that wanted it --
 --- 2 to 4 MiB a frame, which is the frame rate falling through the floor on an Old 3DS.
-local ATLAS_RETRY_SECONDS = 1
-
 local function load_atlas_image(self, atlas)
     if atlas.load_error and atlas._failed_at and love.timer
         and love.timer.getTime() - atlas._failed_at < ATLAS_RETRY_SECONDS then
         return atlas
     end
-    local ok, img = pcall(love.graphics.newImage, atlas.path, { dpiscale = atlas.dpiscale or self.SETTINGS.GRAPHICS.texture_scaling, mipmaps = false })
-    local err = ok and nil or img
-    if not ok then
-        ok, img = pcall(love.graphics.newImage, atlas.path, {})
-        if not ok then err = img end
-    end
+    local img, err = ImageLoad.new_image(atlas.path, { dpiscale = atlas.dpiscale or self.SETTINGS.GRAPHICS.texture_scaling, mipmaps = false })
     -- A sheet that is only ever magnified as a soft image, never as pixel art, declares its
     -- own filter (the menu backdrop).
-    if ok and atlas.filter then img:setFilter(atlas.filter, atlas.filter) end
-    atlas.image = ok and img or nil
-    atlas.load_error = (not ok) and tostring(err) or nil
-    atlas._failed_at = (not ok) and love.timer and love.timer.getTime() or nil
+    if img and atlas.filter then img:setFilter(atlas.filter, atlas.filter) end
+    atlas.image = img
+    atlas.load_error = img == nil and tostring(err) or nil
+    atlas._failed_at = img == nil and love.timer and love.timer.getTime() or nil
     return atlas
 end
 

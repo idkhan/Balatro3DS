@@ -152,4 +152,39 @@ suite.test("slot counts use the label face and step down to stay clear of the sc
     end
 end)
 
+--- #102: with the buttons driving, each top-screen row shows the shoulder button that brings it
+--- down, in its outer corner; on touch, or with nothing in the row, it shows nothing.
+suite.test("the top rows carry their L and R pips while the buttons drive", function()
+    local g, top = fresh_game()
+    T.assert_true(g:add_joker_by_def("j_joker"))
+    T.assert_true(g:add_consumable("tarot_fool") ~= false)
+    if g.layout_consumables then g:layout_consumables() end
+    local drawn = {}
+    local real = g.draw_button_pip
+    g.draw_button_pip = function(self, button, x, y, size)
+        drawn[#drawn + 1] = { button = button, x = x, y = y }
+        return true
+    end
+    local focus = g.gamepad_focus_visible
+    local ok, err = pcall(function()
+        g.gamepad_focus_visible = function() return false end
+        top:draw("top")
+        T.assert_eq(#drawn, 0, "no pips on touch")
+        g.gamepad_focus_visible = function() return true end
+        top:draw("top")
+    end)
+    g.draw_button_pip, g.gamepad_focus_visible = real, focus
+    if not ok then error(err, 0) end
+    local by = {}
+    for _, d in ipairs(drawn) do by[d.button] = d end
+    local l = by[g:get_button_for_role("shoulder_l")]
+    local r = by[g:get_button_for_role("shoulder_r")]
+    T.assert_not_nil(l, "L on the Joker row")
+    T.assert_not_nil(r, "R on the consumable row")
+    local dims = g:get_top_inventory_dims()
+    T.assert_true(l.x < dims.joker_panel_w * 0.25, "L sits at the Joker row's left corner")
+    T.assert_true(r.x > dims.consumable_panel_x + dims.consumable_panel_w * 0.5,
+        "R sits at the consumable row's right corner")
+end)
+
 return suite

@@ -1055,9 +1055,10 @@ local SPECIAL = {
         apply_effect = function(j, ctx)
             if ctx.event_name == "on_destroy" then
                 if not ctx.blueprint and type(ctx.destroyed_cards) == "table" then
+                    -- `v:is_face()` (`card.lua`, Caino): with Pareidolia every card is a face,
+                    -- so a Four destroyed by Trading Card feeds it too.
                     for _, c in ipairs(ctx.destroyed_cards) do
-                        local r = tonumber(c and c.rank)
-                        if r == 11 or r == 12 or r == 13 then
+                        if c and rank_is_face(c.rank) then
                             j.stored_xmult = (tonumber(j.stored_xmult) or 1) + 1
                         end
                     end

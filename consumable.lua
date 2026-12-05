@@ -1,6 +1,7 @@
 ---@class Consumable : Moveable
 Consumable = Moveable:extend()
 
+local ImageLoad = require("image_load")
 local PixelGrid = require("pixel_grid")
 local TooltipDraw = require("tooltip_draw")
 -- Tarots.png starts its negative variants at cell 56. Cells 24-27 are card backs,
@@ -34,6 +35,11 @@ local _sprite_generation = 0
 --- Split out of `consumable_acquire_sprite` so the cost can be paid before the frame that
 --- needs it: `newImage` is a blocking SD read plus a texture build, ~24 ms on console, and
 --- five of them landing together is a visible freeze rather than a slow frame.
+--- Seconds a sprite that failed to load waits before it is read again. A failure used to be
+--- cached for the rest of the run, so one load that hit a full texture heap left that card
+--- blank until the run ended (issue #100).
+local SPRITE_RETRY_SECONDS = 1
+
 local function consumable_load_sprite(index)
     local entry = _sprite_cache[index]
     if not entry then
@@ -41,23 +47,22 @@ local function consumable_load_sprite(index)
         -- counted and freed exactly like a vanilla one.
         local path = (type(index) == "string" and SMODS and SMODS.sprite_path(index))
             or string.format("%s%03d.png", CONSUMABLE_SPRITE_DIR, tonumber(index) or 0)
-        local ok, image = pcall(love.graphics.newImage, path, { dpiscale = 1, mipmaps = false })
-        local err = ok and nil or image
-        if not ok then
-            ok, image = pcall(love.graphics.newImage, path, {})
-            if not ok then err = image end
-        end
         entry = {
             name = "Consumable_" .. tostring(index),
             path = path,
-            image = ok and image or nil,
-            load_error = (not ok) and tostring(err) or nil,
             px = 64,
             py = 96,
             cols = 1,
         }
         _sprite_cache[index] = entry
+    elseif entry.image or (entry._failed_at and love.timer
+            and love.timer.getTime() - entry._failed_at < SPRITE_RETRY_SECONDS) then
+        return entry
     end
+    local image, err = ImageLoad.new_image(entry.path, { dpiscale = 1, mipmaps = false })
+    entry.image = image
+    entry.load_error = image == nil and tostring(err) or nil
+    entry._failed_at = image == nil and love.timer and love.timer.getTime() or nil
     return entry
 end
 
@@ -301,6 +306,16 @@ function Consumable:draw()
     -- re-centring the way `Card:draw` does.
     local scale = self.VT.scale * (self.juice_scale or 1)
     local rot = PixelGrid.turn(self.VT.r + (self.juice_r or 0), self.VT.w * scale, self.VT.h * scale)
+
+    -- A sprite that failed to load (a full texture heap) asks again, at most once a second,
+    -- instead of staying blank. The ownership count was taken at construction.
+    if self.atlas and not self.atlas.image and not self._texture_released
+        and self._sprite_gen == _sprite_generation and self._sprite_index ~= nil then
+        consumable_load_sprite(self._sprite_index)
+        if self.atlas.image then
+            self.quad = consumable_compute_quad(self.atlas, 0)
+        end
+    end
 
     -- The plain path draws exactly one quad, so the pivot transform goes into that draw's own
     -- arguments instead of onto the stack: translate/rotate/scale/translate about (cx, cy) and

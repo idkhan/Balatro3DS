@@ -3,6 +3,7 @@ return {
     ["hand.flush_house"] = "同花葫芦",
     ["hand.five_of_a_kind"] = "五条",
     ["hand.straight_flush"] = "同花顺",
+    ["hand.royal_flush"] = "皇家同花顺",
     ["hand.four_of_a_kind"] = "四条",
     ["hand.full_house"] = "葫芦",
     ["hand.flush"] = "同花",
