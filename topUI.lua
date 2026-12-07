@@ -547,6 +547,9 @@ function TopUI:draw(screen)
     end
     if handHidden then
         handSelected = "???"
+    elseif handSelected == "Straight Flush" and not levelup and G.selectedHandRoyal then
+        -- `disp_text = 'Royal Flush'` (`state_events.lua:557-565`): a name, not a hand.
+        handSelected = I18N.text("hand.royal_flush", nil, "Royal Flush")
     elseif handSelected ~= "" then
         -- `handSelected` is the internal hand name; only what is drawn is translated.
         handSelected = I18N.hand_name(handSelected)
@@ -826,6 +829,15 @@ function TopUI:draw(screen)
     -- place they get drawn. Without it a tarot used from the readout simply blinked out.
     TopUI.draw_offscreen_row_ghosts(jokerDepthOffset)
 
+    -- The shoulder buttons bring a top-screen row down to read it. Nothing said
+    -- so, and the top screen cannot be tapped, so each row carries its button's pip in its
+    -- outer corner while the buttons are driving and the press would do something.
+    TopUI.draw_shoulder_pips(draw_jokers_top, draw_cons_top, jokerDepthOffset, {
+        joker_x = joker_panel_x, joker_y = slot_y,
+        cons_x = dims.consumable_panel_x, cons_w = dims.consumable_panel_w,
+        cons_y = (G.joker_slot_y_top or slot_y + panel_pad) - 3,
+    })
+
     if self.popups then
         for _, popup in ipairs(self.popups) do
             if popup and popup.draw then
@@ -834,6 +846,33 @@ function TopUI:draw(screen)
         end
     end
 
+end
+
+local SHOULDER_PIP_SIZE = 11
+local SHOULDER_PIP_INSET = 2
+
+---@param jokers_shown boolean the Joker row is on this screen with something in it
+---@param consumables_shown boolean the same for the consumable row
+---@param depth_offset number stereoscopic shift of the rows
+---@param geo table tray corners: `joker_x`, `joker_y`, `cons_x`, `cons_w`, `cons_y`
+function TopUI.draw_shoulder_pips(jokers_shown, consumables_shown, depth_offset, geo)
+    if not (G and G.draw_button_pip and G.get_button_for_role) then return end
+    if not (G.gamepad_focus_visible and G:gamepad_focus_visible()) then return end
+    if G._panel_toggle_blocked and G:_panel_toggle_blocked() then return end
+    local function can_pull(which)
+        return not G.can_pull_panel or G:can_pull_panel(which)
+    end
+    love.graphics.setColor(1, 1, 1, 1)
+    local x_shift = -(depth_offset or 0)
+    if jokers_shown and can_pull("jokers") then
+        G:draw_button_pip(G:get_button_for_role("shoulder_l"),
+            geo.joker_x + SHOULDER_PIP_INSET + x_shift, geo.joker_y + SHOULDER_PIP_INSET, SHOULDER_PIP_SIZE)
+    end
+    if consumables_shown and can_pull("consumables") then
+        G:draw_button_pip(G:get_button_for_role("shoulder_r"),
+            geo.cons_x + geo.cons_w - SHOULDER_PIP_INSET - SHOULDER_PIP_SIZE + x_shift,
+            geo.cons_y + SHOULDER_PIP_INSET, SHOULDER_PIP_SIZE)
+    end
 end
 
 --- Draw the nodes tagged `_draw_screen == "top"`: cards that have been unlinked from the joker

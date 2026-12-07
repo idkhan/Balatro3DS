@@ -808,7 +808,10 @@ function Hand:discard_selected()
             if node and node.card_data then discarded[#discarded + 1] = node.card_data end
         end
         -- `state_events.lua:431` fires this with the cards that were let go.
-        self.game:check_unlock("discard_custom", { cards = discarded })
+        -- `calculate_play` has already read the selection being let go: the reference
+        -- evaluates `args.cards` the same way (`common_events.lua:1570-1581`).
+        local hand_name = G.selectedHand and G.handlist and G.handlist[G.selectedHand] or nil
+        self.game:check_unlock("discard_custom", { cards = discarded, hand_name = hand_name })
     end
     self:_discard_selected_impl("discard")
 end
@@ -2782,6 +2785,7 @@ function Hand:calculate_play()
         end
         print("No cards selected")
         G.selectedHandHidden = false
+        G.selectedHandRoyal = false
         G.selectedHand = -1
         G.selectedHandLevel = 1
         G.selectedHandChips = 0
@@ -3148,6 +3152,22 @@ function Hand:calculate_play()
             end
         end
         if not any then mark_all_ordered() end
+    end
+
+    -- A Straight Flush is shown as a Royal Flush when its own cards (the flush and the straight,
+    -- before Stones or Splash join them) all rank 10 or higher. Display text only: it scores as
+    -- a Straight Flush (`state_events.lua:557-565`).
+    G.selectedHandRoyal = false
+    if hi == 4 then
+        local min = 10
+        for _, group in ipairs({ flush_nodes(), straight_nodes() }) do
+            for _, node in ipairs(group) do
+                local d = node.card_data or {}
+                local r = d.enhancement ~= "stone" and tonumber(d.rank) or -1
+                if r < min then min = r end
+            end
+        end
+        G.selectedHandRoyal = min >= 10
     end
 
     if G:hasJoker("j_splash") then
