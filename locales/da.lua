@@ -3,6 +3,8 @@ return {
     ["language.zh_CN"] = "Simplificeret Kinesisk",
     ["language.da"] = "Dansk",
     ["language.it"] = "Italiensk",
+    ["language.ja"] = "Japansk",
+    ["language.it"] = "Italiensk",
     ["common.back"] = "Tilbage",
     ["common.continue"] = "Fortsæt",
     ["common.none"] = "ingen",
