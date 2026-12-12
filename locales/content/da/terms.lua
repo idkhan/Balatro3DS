@@ -34,7 +34,7 @@ return {
     ["term.consumable"] = "Forbrugskort",
     ["term.blind"] = "Blind",
     ["term.deck"] = "Sæt",
-    ["term.voucher"] = "Gavekort",
+    ["term.voucher"] = "Kupon",
     ["term.tag"] = "Tag",
     ["term.not_discovered"] = "Ikke Opdaget",
     ["term.no_special_effect"] = "Ingen Special Effekt.",
