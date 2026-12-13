@@ -1,5 +1,5 @@
 return {
-    ["tag.tag_uncommon.name"] = "Ualmindelig Tag,
+    ["tag.tag_uncommon.name"] = "Ualmindelig Tag",
     ["tag.tag_uncommon.description"] = "Næste Shop har en gratis Ualmindelig Joker",
     ["tag.tag_rare.name"] = "Sjælden Tag",
     ["tag.tag_rare.description"] = "Næste Shop har en gratis Sjælden Joker",
@@ -40,12 +40,12 @@ return {
     ["tag.tag_d_six.name"] = "D6 Tag",
     ["tag.tag_d_six.description"] = "Genrulninger i den næste shop starter med $0",
     ["tag.tag_top_up.name"] = "Top-Op Tag",
-    ["tag.tag_top_up.description"] = "Skaber 2 Almindelige Jokere (Skal have rum）",
+    ["tag.tag_top_up.description"] = "Skaber 2 Almindelige Jokere (Skal have rum)",
     ["tag.tag_skip.name"] = "Hurtig Tag",
     ["tag.tag_skip.description"] = "Giver $5 for hver Blind der blev sprunget over i dette løb ",
     ["tag.tag_orbital.name"] = "Kredsløbende Tag",
     ["tag.tag_orbital.description"] = "Opgradere en tilfældig Poker Hånd med 3 niveauer",
     ["tag.tag_orbital.hand_description"] = "Opgradere “{hand}” med 3 niveauer",
     ["tag.tag_economy.name"] = "Økonomi Tag",
-    ["tag.tag_economy.description"] = "Fordobbler dine penge（Maximum af $40）",
+    ["tag.tag_economy.description"] = "Fordobbler dine penge (Maximum af $40)",
 }
