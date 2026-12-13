@@ -190,7 +190,7 @@ local descriptions = {
     j_abstract = { "+3 Mult for hver Joker Kort", { kind = "Nuværende", text = "Nuværende" } },
     j_delayed_grat = "Tjen $2 per Kassering hvis ingen Kassering er brugt i slutningen af runden",
     j_hack = "Genaktiver hvert spillet 2, 3, 4 eller 5",
-    j_pareidolia = "Alle kort ses Ansigts kort",
+    j_pareidolia = "Alle kort ses som Ansigts kort",
     j_gros_michel = { "+15 Mult", "1/6 chance for at dette kort bliver ødelagt i slutningen af runden" },
     j_even_steven = { "Spillede kort med lige rang giver +4 Mult når scorede", "(10,8,6,4,2)" },
     j_odd_todd = { "Spillede kort med ulige rang giver +31 Chips når scorede", "(A,9,7,5,3)" },
