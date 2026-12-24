@@ -1039,6 +1039,7 @@ function Joker:resolve_tooltip_line_segments(line_def)
     if line_def.kind == "current" then
         text = self:get_live_current_tooltip_text(text, line_def.runtime)
     end
+    if line_def.color_key then return { { text = text, color_key = line_def.color_key } } end
     return TooltipDraw.build_segments_from_text(text)
 end
 

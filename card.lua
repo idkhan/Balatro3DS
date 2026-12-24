@@ -762,7 +762,7 @@ local function build_line_run(font, line)
 
     if type(line) == "table" then
         run.measure = font:getWidth(line.text)
-        return run_add(run, font, line.text, line.color or TOOLTIP_BODY_GREY)
+        return run_add(run, font, line.text, line.color or (line.color_key and TooltipDraw.tooltip_color_by_key(line.color_key)) or TOOLTIP_BODY_GREY)
     end
 
     run.measure = font:getWidth(line)
@@ -814,7 +814,7 @@ local function wrap_runs(font, lines, limit)
                 local parts = {}
                 for _, seg in ipairs(segs) do parts[#parts + 1] = seg.text end
                 local piece = table.concat(parts)
-                pieces[#pieces + 1] = type(line) == "table" and { text = piece, color = line.color } or piece
+                pieces[#pieces + 1] = type(line) == "table" and { text = piece, color = line.color, color_key = line.color_key } or piece
             end
         end
         for _, piece in ipairs(pieces) do
