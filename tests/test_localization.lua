@@ -227,6 +227,40 @@ suite.test("English content text is exactly the catalog's", function()
     T.assert_eq(entries[1].name, "Joker")
 end)
 
+suite.test("Danish Joker tooltips resolve live targets and counters", function()
+    G = bootstrap.new_game(5513)
+    I18N.set_language("da")
+    local function render(id)
+        local j = Joker(0, 0, 1, 1, JOKER_DEFS[id])
+        j.random_rank, j.random_suit, j.random_hand = 14, "Hearts", "Two Pair"
+        j.runtime_counter = 3
+        local parts = {}
+        for _, line in ipairs(j:get_tooltip_body_lines()) do
+            for _, seg in ipairs(j:resolve_tooltip_line_segments(line)) do
+                parts[#parts + 1] = seg.text
+            end
+        end
+        return table.concat(parts)
+    end
+    local cases = {
+        j_mail = { "Es", "$5" }, j_idol = { "Es", "Hjerter" },
+        j_ancient_joker = { "Hjerter" }, j_todo_list = { "To Par", "$4" },
+        j_castle = { "Hjerter", I18N.t("term.current_chips", { value = 3 }) },
+        j_loyalty_card = { I18N.t("term.remaining", { value = 3 }) },
+    }
+    local results = {}
+    for id in pairs(cases) do results[id] = render(id) end
+    back_to_english()
+    for id, expected in pairs(cases) do
+        local text = results[id]
+        T.assert_false(text:find("[{}%[%]]") ~= nil, id .. ": " .. text)
+        for _, value in ipairs(expected) do
+            local _, last = text:find(value, 1, true)
+            T.assert_true(last ~= nil and not text:find(value, last + 1, true), id .. ": " .. text)
+        end
+    end
+end)
+
 suite.test("in Chinese, Jokers, consumables, blinds and the collection read translated", function()
     local game = bootstrap.new_game(5512)
     G = game
