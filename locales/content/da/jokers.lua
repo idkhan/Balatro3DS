@@ -175,7 +175,7 @@ local descriptions = {
     j_four_fingers = "Alle Flush og Liger kan laves med 4 kort",
     j_mime = "Genaktivere alle kort holdt i hånden med evner",
     j_credit_card = "Tillader dig at gå op til -$20 i gæld",
-    j_ceremonial = { "Når en Blind bliver Valgt, ødelæg Jokeren til højre", "og Tilføjer permanent dobbelt dens værdi til denne Mult", { kind = "current", text = "" } },
+    j_ceremonial = { "Når en Blind bliver Valgt, ødelæg Jokeren til højre", "og Tilføj permanent dobbelt dens værdi til denne Mult", { kind = "current", text = "" } },
     j_banner = { { text = "+30 Chips for hver Kassering der er tilbage", color_key = "CHIPS" } },
     j_mystic_summit = { { text = "+15 Mult når du har ingen Kasseringer tilbage" } },
     j_marble = "Tilføjer et Sten kort når et Sæt bliver valgt",
