@@ -8471,12 +8471,12 @@ function Game:draw_bottom_blind_select()
         }
 
         -- Keep the full reward line inside the card, including localized labels.
-        local scoreWidth = 86
+        local scoreWidth = 80
         local reward = self:get_blind_reward(i)
         love.graphics.setFont(text_font)
         love.graphics.setColor(self.C.BLOCK.BACK)
         tx = x + math.floor((card_w - scoreWidth) / 2)
-        love.graphics.rectangle("fill", tx, y + scorePosY + 2, scoreWidth, scoreHeight, 4, 4)
+        love.graphics.rectangle("fill", tx, y + scorePosY + 2, scoreWidth, scoreHeight - 2, 4, 4)
 
         -- Three rows laid out by their letters: label, target, reward. The target is the number
         -- the player is here to read, so it gets the PRICE face (11 px capitals, up from SMALL's
