@@ -234,9 +234,13 @@ function CollectionUI.draw_entry_tooltip(game, node, draw_x, draw_y)
     local TooltipDraw = require("tooltip_draw")
     local resolved = {}
     for _, line in ipairs(raw_lines or {}) do
-        local split = TooltipDraw.resolved_lines_from_multiline(tostring(line))
-        for _, sl in ipairs(split) do
-            resolved[#resolved + 1] = sl
+        local segments = TooltipDraw.structured_segments(line)
+        if segments then
+            resolved[#resolved + 1] = segments
+        else
+            for _, sl in ipairs(TooltipDraw.resolved_lines_from_multiline(line)) do
+                resolved[#resolved + 1] = sl
+            end
         end
     end
     local font = game.FONTS.PIXEL.TOOLTIP or love.graphics.getFont()

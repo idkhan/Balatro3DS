@@ -277,6 +277,13 @@ function M.tooltip_color_by_key(color_key)
     return { 0.22, 0.24, 0.26, 1 }
 end
 
+--- Locales can supply one coloured run directly, or a list of runs from a mod.
+function M.structured_segments(line)
+    if type(line) ~= "table" then return nil end
+    if type(line.segments) == "table" then return line.segments end
+    if type(line.text) == "string" then return { line } end
+end
+
 --- One semantic line per non-empty row in `s` (split on newlines).
 function M.resolved_lines_from_multiline(s)
     local resolved = {}

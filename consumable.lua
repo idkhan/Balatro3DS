@@ -573,11 +573,8 @@ function Consumable:draw_tooltip(draw_x, draw_y)
 
     local resolved = {}
     for _, line in ipairs(lines) do
-        if type(line) == "table" and type(line.segments) == "table" then
-            resolved[#resolved + 1] = line.segments
-        else
-            resolved[#resolved + 1] = TooltipDraw.build_segments_from_text(line)
-        end
+        resolved[#resolved + 1] = TooltipDraw.structured_segments(line)
+            or TooltipDraw.build_segments_from_text(line)
     end
 
     TooltipDraw.draw_tooltip_layout(

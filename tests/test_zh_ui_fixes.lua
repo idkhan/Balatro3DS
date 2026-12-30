@@ -199,4 +199,49 @@ suite.test("the round score label stays inside its row in Chinese",function()
     end
 end)
 
+suite.test("Chinese consumables and collection entries render text and colour, not table addresses",function()
+    local g=bootstrap.new_game(735);G=g;I18N.set_language("zh_CN")
+    g.is_discovered=function() return true end
+    local draw=require("tooltip_draw")
+    local collection=require("collection_ui")
+    local original=draw.draw_tooltip_layout
+    local captured={}
+    draw.draw_tooltip_layout=function(_,_,lines) captured[#captured+1]=lines[1][1] end
+    local ok,err=pcall(function()
+        local node={VT={w=64,h=96,scale=1},get_tooltip_body_lines=Consumable.get_tooltip_body_lines}
+        for _,id in ipairs({"tarot_magician","spectral_black_hole"}) do
+            node.def=CONSUMABLE_DEFS[id]
+            Consumable.draw_tooltip(node,0,0)
+        end
+        for _,entry in ipairs({
+            {node_kind="enhanced",enhancement="bonus"},
+            {node_kind="enhanced",enhancement="mult"},
+            {node_kind="seal",seal="gold"},
+        }) do
+            node._collection_entry=entry
+            collection.draw_entry_tooltip(g,node,0,0)
+        end
+    end)
+    draw.draw_tooltip_layout=original
+    I18N.set_language("en")
+    if not ok then error(err) end
+    for i,expected in ipairs({
+        {"将至多 2 张所选卡牌增强为幸运牌","IMPORTANT"},
+        {"所有牌型提升 1 级","IMPORTANT"},
+        {"+30 筹码","CHIPS"},{"+4 倍率","MULT"},{"计分时获得 $3","MONEY"},
+    }) do
+        T.assert_eq(captured[i].text,expected[1])
+        T.assert_eq(captured[i].color_key,expected[2])
+    end
+end)
+
+suite.test("Chinese Joker descriptions retain their explicit colour",function()
+    I18N.set_language("zh_CN")
+    local line=I18N.content_lines("joker","j_joker")[1]
+    I18N.set_language("en")
+    local segments=Joker.resolve_tooltip_line_segments({},line)
+    T.assert_eq(segments[1].text,"+4 倍率")
+    T.assert_eq(segments[1].color_key,"MULT")
+end)
+
 return suite
